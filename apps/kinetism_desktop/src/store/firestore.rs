@@ -233,6 +233,7 @@ pub fn record_from_fields(id: &str, f: &Fields) -> MeasurementRecord {
             _ => MmtSource::Auto,
         },
         auto_mmt_grade: get_i64(f, "autoMmtGrade").map(|g| g.clamp(0, 5) as u8),
+        mmt_modifier: None,
         attempt_number: get_i64(f, "attemptNumber")
             .filter(|n| *n >= 1)
             .map(|n| n as u32)
@@ -278,7 +279,7 @@ pub fn game_to_fields(g: &GameSession) -> Fields {
 
 pub fn game_from_fields(id: &str, f: &Fields) -> Option<GameSession> {
     let level = get_str(f, "levelKey")
-        .and_then(|k| GameLevel::ALL.into_iter().find(|l| l.key() == k))
+        .and_then(|k| GameLevel::from_key(&k))
         .or_else(|| get_i64(f, "level").and_then(GameLevel::from_index))?;
     let count = |key: &str| get_i64(f, key).unwrap_or(0).max(0) as u32;
     Some(GameSession {
@@ -302,6 +303,8 @@ pub fn game_from_fields(id: &str, f: &Fields) -> Option<GameSession> {
         max_elevation_deg: get_f64(f, "maxElevationDegrees").unwrap_or(0.0),
         recorded_at: get_time(f, "date"),
         source: get_str(f, "source").unwrap_or_default(),
+        plan_item_id: None,
+        assistance_mode: None,
     })
 }
 
@@ -513,6 +516,7 @@ mod tests {
             mmt_rationale: "physio".into(),
             mmt_source: MmtSource::Physio,
             auto_mmt_grade: Some(3),
+            mmt_modifier: None,
             attempt_number: 3,
             elbow_flexion_degrees: Some(5.0),
             plane_degrees: Some(-4.0),
@@ -567,6 +571,8 @@ mod tests {
             max_elevation_deg: 131.0,
             recorded_at: p.updated_at,
             source: "kinetism-desktop".into(),
+            plan_item_id: None,
+            assistance_mode: None,
         };
         assert_eq!(game_from_fields("game-1", &game_to_fields(&g)), Some(g));
     }
@@ -713,7 +719,7 @@ mod tests {
         .expect("an unknown levelKey falls back to the index");
         assert_eq!(unknown_key.level, GameLevel::PnfD2);
         assert!(
-            game(json!({"patientId": {"stringValue": "p1"}, "level": {"integerValue": "7"}}))
+            game(json!({"patientId": {"stringValue": "p1"}, "level": {"integerValue": "42"}}))
                 .is_none(),
             "unknown level index"
         );

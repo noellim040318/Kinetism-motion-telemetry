@@ -15,3 +15,9 @@ local.env.json
 *.p12
 **/key.properties
 **/*service-account*.json
+
+# Kinetism Supabase local configuration (URL + publishable key only; never commit)
+supabase.json
+supabase.local.json
+supabase/.temp/
+supabase/.branches/

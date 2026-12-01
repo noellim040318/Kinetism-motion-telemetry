@@ -51,6 +51,9 @@ pub struct MeasurementRecord {
     pub mmt_rationale: String,
     pub mmt_source: MmtSource,
     pub auto_mmt_grade: Option<u8>,
+    /// + or - set by the physiotherapist, only for grades 2 to 4.
+    #[serde(default)]
+    pub mmt_modifier: Option<crate::grading::GradeModifier>,
     pub attempt_number: u32,
     pub elbow_flexion_degrees: Option<f64>,
     pub plane_degrees: Option<f64>,
@@ -73,22 +76,60 @@ pub enum GameLevel {
     AppleTrace,
     PnfD1,
     PnfD2,
+    /// Level 2 reach game: sliding on a table (gravity reduced).
+    Tabletop,
+    /// Level 2 reach game: lifting the arm while lying on the back.
+    Supine,
+    /// Level 3 game: hold the arm still on a target (time held, not force).
+    Isometric,
+    /// Level 3 game: lift the arm out to the side against gravity.
+    AntiGravity,
+    /// Level 3 game: everyday arm positions (no finger or grip tasks).
+    Functional,
 }
 
 impl GameLevel {
+    /// The fruit levels that unlock one another. The reach games are not part
+    /// of that chain: a physiotherapist's plan decides when they are played.
     pub const ALL: [GameLevel; 3] = [GameLevel::AppleTrace, GameLevel::PnfD1, GameLevel::PnfD2];
+    pub const REACH: [GameLevel; 2] = [GameLevel::Tabletop, GameLevel::Supine];
+    /// Level 3 games; levels 4 and 5 use the same games.
+    pub const ACTIVE: [GameLevel; 3] = [
+        GameLevel::Isometric,
+        GameLevel::AntiGravity,
+        GameLevel::Functional,
+    ];
+
+    pub fn is_reach(self) -> bool {
+        Self::REACH.contains(&self) || Self::ACTIVE.contains(&self)
+    }
+
+    pub fn from_key(key: &str) -> Option<GameLevel> {
+        Self::ALL
+            .into_iter()
+            .chain(Self::REACH)
+            .chain(Self::ACTIVE)
+            .find(|l| l.key() == key)
+    }
 
     pub fn index(self) -> u8 {
         match self {
             GameLevel::AppleTrace => 0,
             GameLevel::PnfD1 => 1,
             GameLevel::PnfD2 => 2,
+            GameLevel::Tabletop => 3,
+            GameLevel::Supine => 4,
+            GameLevel::Isometric => 5,
+            GameLevel::AntiGravity => 6,
+            GameLevel::Functional => 7,
         }
     }
 
     pub fn from_index(i: i64) -> Option<GameLevel> {
         GameLevel::ALL
             .into_iter()
+            .chain(GameLevel::REACH)
+            .chain(GameLevel::ACTIVE)
             .find(|l| i64::from(l.index()) == i)
     }
 
@@ -97,6 +138,11 @@ impl GameLevel {
             GameLevel::AppleTrace => "apple_trace",
             GameLevel::PnfD1 => "pnf_d1",
             GameLevel::PnfD2 => "pnf_d2",
+            GameLevel::Tabletop => "tabletop_slide",
+            GameLevel::Supine => "supine_lift",
+            GameLevel::Isometric => "isometric_hold",
+            GameLevel::AntiGravity => "antigravity_raise",
+            GameLevel::Functional => "functional_reach",
         }
     }
 
@@ -105,6 +151,11 @@ impl GameLevel {
             GameLevel::AppleTrace => "Level 0 - Draw the Apple",
             GameLevel::PnfD1 => "Level 1 - PNF D1 Slice",
             GameLevel::PnfD2 => "Level 2 - PNF D2 Slice",
+            GameLevel::Tabletop => "Level 2 - Tabletop Sliding",
+            GameLevel::Supine => "Level 2 - Supine Lift",
+            GameLevel::Isometric => "Level 3 - Isometric Hold",
+            GameLevel::AntiGravity => "Level 3 - Anti-Gravity Raise",
+            GameLevel::Functional => "Level 3 - Functional Reach",
         }
     }
 
@@ -113,6 +164,11 @@ impl GameLevel {
             GameLevel::AppleTrace => "L0 Apple",
             GameLevel::PnfD1 => "L1 D1",
             GameLevel::PnfD2 => "L2 D2",
+            GameLevel::Tabletop => "L2 Table",
+            GameLevel::Supine => "L2 Supine",
+            GameLevel::Isometric => "L3 Hold",
+            GameLevel::AntiGravity => "L3 Raise",
+            GameLevel::Functional => "L3 Daily",
         }
     }
 
@@ -126,6 +182,21 @@ impl GameLevel {
             }
             GameLevel::PnfD2 => {
                 "D2 flexion: swipe from the opposite hip up and out above your shoulder (like drawing a sword), slicing the fruit. Return to the basket."
+            }
+            GameLevel::Tabletop => {
+                "Rest your arm on a table and slide your hand to each glowing target, forward then out to the side. Hold on each target for a moment."
+            }
+            GameLevel::Isometric => {
+                "Move your arm to the glowing target and hold it still for several seconds. This measures how long you can hold the position. It does not measure strength."
+            }
+            GameLevel::AntiGravity => {
+                "Sitting up, lift your arm out to the side to each glowing target against gravity, hold, then lower it."
+            }
+            GameLevel::Functional => {
+                "Move your arm to everyday positions: reach forward, hand to mouth, reach across to your other shoulder, rest in your lap. Only the arm position is measured."
+            }
+            GameLevel::Supine => {
+                "Lie on your back. Lift your arm forward to each glowing target, then lower it. Hold on each target for a moment. Calibrate while lying down."
             }
         }
     }
@@ -143,6 +214,15 @@ impl GameLevel {
                 Muscle::Supraspinatus,
                 Muscle::Infraspinatus,
             ],
+            GameLevel::Tabletop => &[Muscle::MiddleDeltoid, Muscle::AnteriorDeltoid],
+            GameLevel::Supine => &[Muscle::AnteriorDeltoid, Muscle::PectoralisMajor],
+            GameLevel::Isometric => &[Muscle::MiddleDeltoid, Muscle::Supraspinatus],
+            GameLevel::AntiGravity => &[
+                Muscle::MiddleDeltoid,
+                Muscle::Supraspinatus,
+                Muscle::AnteriorDeltoid,
+            ],
+            GameLevel::Functional => &[Muscle::AnteriorDeltoid, Muscle::BicepsBrachii],
         }
     }
 
@@ -150,13 +230,23 @@ impl GameLevel {
         match self {
             GameLevel::AppleTrace => Some(GameLevel::PnfD1),
             GameLevel::PnfD1 => Some(GameLevel::PnfD2),
-            GameLevel::PnfD2 => None,
+            GameLevel::PnfD2
+            | GameLevel::Tabletop
+            | GameLevel::Supine
+            | GameLevel::Isometric
+            | GameLevel::AntiGravity
+            | GameLevel::Functional => None,
         }
     }
 
     pub fn previous(self) -> Option<GameLevel> {
         match self {
-            GameLevel::AppleTrace => None,
+            GameLevel::AppleTrace
+            | GameLevel::Tabletop
+            | GameLevel::Supine
+            | GameLevel::Isometric
+            | GameLevel::AntiGravity
+            | GameLevel::Functional => None,
             GameLevel::PnfD1 => Some(GameLevel::AppleTrace),
             GameLevel::PnfD2 => Some(GameLevel::PnfD1),
         }
@@ -183,6 +273,12 @@ pub struct GameSession {
     pub max_elevation_deg: f64,
     pub recorded_at: Option<DateTime<Utc>>,
     pub source: String,
+    /// The approved plan item this round was played against. Only sessions with
+    /// one are uploaded: the database refuses any other.
+    #[serde(default)]
+    pub plan_item_id: Option<String>,
+    #[serde(default)]
+    pub assistance_mode: Option<String>,
 }
 
 /// Score needed on a level to unlock the next one.
@@ -220,6 +316,7 @@ mod tests {
             mmt_rationale: String::new(),
             mmt_source: MmtSource::Auto,
             auto_mmt_grade: Some(grade),
+            mmt_modifier: None,
             attempt_number: 1,
             elbow_flexion_degrees: None,
             plane_degrees: None,

@@ -2,8 +2,7 @@
 
 use crate::app::{KinetismApp, MeasureStage, Screen};
 use crate::clinical::{
-    Anthropometrics, MmtResult, Movement, PHONE_APP_DEFAULT_ACCEL_G, Side, grade_elbow_flexion,
-    grade_shoulder_abduction, mmt_title,
+    Anthropometrics, MmtResult, Movement, PHONE_APP_DEFAULT_ACCEL_G, Side, mmt_title,
 };
 use crate::kinematics::ArmPose;
 use crate::model::{MeasurementRecord, MmtSource, Patient, SOURCE_DESKTOP, new_id};
@@ -19,6 +18,7 @@ impl KinetismApp {
             return;
         }
         match self.measure.stage {
+            MeasureStage::Sensors => self.sensors_screen(ui),
             MeasureStage::Setup => self.measure_setup(ui),
             MeasureStage::Calibrate => {
                 ui::eyebrow(ui, "Step 4 · Calibrate");
@@ -36,8 +36,10 @@ impl KinetismApp {
         ui::eyebrow(ui, "Step 3 · Measure");
         ui::title(ui, "What are you measuring?");
         ui.add_space(6.0);
+        let patient_flow = self.is_patient_account();
         ui.horizontal(|ui| {
-            for movement in Movement::ALL {
+            // A patient is walked through both tests in order.
+            for movement in Movement::ALL.into_iter().filter(|_| !patient_flow) {
                 let selected = self.measure.movement == movement;
                 let subtitle = match movement {
                     Movement::ShoulderAbduction => {
@@ -292,6 +294,10 @@ impl KinetismApp {
             peak,
             peak_pose,
         };
+        if self.is_patient_account() {
+            self.patient_test(ui, &attempt);
+            return;
+        }
         let mmt = attempt.grade();
         let practice = self.practice_only();
         ui.horizontal(|ui| {
@@ -472,7 +478,7 @@ impl KinetismApp {
 
     /// Saves the attempt for the current patient. Simulator data never becomes
     /// a patient record (demo mode excepted).
-    fn record_attempt(&mut self, attempt: &Attempt) {
+    pub(super) fn record_attempt(&mut self, attempt: &Attempt) {
         let Some(patient) = self.current_patient() else {
             return;
         };
@@ -585,35 +591,34 @@ impl KinetismApp {
 }
 
 /// One captured attempt, before it becomes a record.
-struct Attempt {
-    movement: Movement,
+pub(super) struct Attempt {
+    pub(super) movement: Movement,
     side: Side,
     arm: Anthropometrics,
     /// Angle when Record is pressed, with the load at that angle.
-    angle: f64,
+    pub(super) angle: f64,
     force: f64,
     torque: Option<f64>,
     /// Highest angle of the attempt and the arm's posture at that moment.
-    peak: f64,
+    pub(super) peak: f64,
     peak_pose: Option<ArmPose>,
 }
 
 impl Attempt {
     /// Automatic grade, judged at the peak: its angle and its posture.
     fn grade(&self) -> MmtResult {
-        match self.movement {
-            Movement::ShoulderAbduction => grade_shoulder_abduction(
-                self.peak,
-                self.peak_pose.and_then(|p| p.elbow_flexion_deg),
-                self.peak_pose.and_then(|p| p.plane_deg),
-            ),
-            Movement::ElbowFlexion => grade_elbow_flexion(
-                self.peak,
-                self.arm
-                    .elbow_force_newtons(self.peak, PHONE_APP_DEFAULT_ACCEL_G),
-                &self.arm,
-            ),
-        }
+        // The grader is replaceable; today it is the fixed-threshold rule set.
+        use crate::grading::{Grader, GradingInput, RuleBasedGrader};
+        RuleBasedGrader.grade(&GradingInput {
+            movement: self.movement,
+            peak_angle_deg: self.peak,
+            elbow_flexion_deg: self.peak_pose.and_then(|p| p.elbow_flexion_deg),
+            plane_deg: self.peak_pose.and_then(|p| p.plane_deg),
+            force_n: self
+                .arm
+                .elbow_force_newtons(self.peak, PHONE_APP_DEFAULT_ACCEL_G),
+            arm: self.arm,
+        })
     }
 
     /// The record saved as attempt `number`; elbow and plane describe the peak.
@@ -637,6 +642,7 @@ impl Attempt {
             mmt_rationale: mmt.rationale,
             mmt_source: MmtSource::Auto,
             auto_mmt_grade: Some(mmt.grade),
+            mmt_modifier: None,
             attempt_number: number,
             elbow_flexion_degrees: self.peak_pose.and_then(|p| p.elbow_flexion_deg).map(round1),
             plane_degrees: self.peak_pose.and_then(|p| p.plane_deg).map(round1),
@@ -673,6 +679,7 @@ fn auto_rationale(r: &MeasurementRecord) -> &str {
 mod tests {
     use super::*;
     use crate::app::tests::{calibrate_simulator, calibrate_wifi, demo, test_app, test_dir, wifi};
+    use crate::clinical::grade_shoulder_abduction;
     use crate::kinematics::{SAMPLES_PER_POSE, SimArm};
     use crate::sensor::TimedFrame;
     use crate::sensor::frame::SensorFrame;
@@ -697,6 +704,7 @@ mod tests {
             mmt_rationale: rationale.into(),
             mmt_source: MmtSource::Auto,
             auto_mmt_grade: Some(3),
+            mmt_modifier: None,
             attempt_number: 1,
             elbow_flexion_degrees: None,
             plane_degrees: None,

@@ -2,6 +2,7 @@
 
 use crate::app::{KinetismApp, Screen};
 use crate::clinical::{Movement, Side};
+use crate::forearm::RotationDirection;
 use crate::game::fx::{Fx, fruit_colors};
 use crate::game::pnf::{FruitKind, Phase, ZONE_RADIUS};
 use crate::game::{Game, GameEvent, Mode, Pt, Stage, best_score, is_unlocked, streak_days};
@@ -403,14 +404,19 @@ impl KinetismApp {
         let games = self.store.games_for(&patient.id);
         let streak = streak_days(&games, chrono::Local::now().date_naive());
         let override_all = self.store.settings.physio_unlock_all;
+        // A patient account plays what the physiotherapist approved. The score
+        // chain and the override belong to the physiotherapist's own use.
+        let patient_account = self.is_patient_account();
+        let approved = |app: &Self, l: GameLevel| app.approved_item(&patient.id, l).is_some();
         let status: Vec<(GameLevel, bool, Option<f64>)> = GameLevel::ALL
             .into_iter()
             .map(|l| {
-                (
-                    l,
-                    is_unlocked(&games, l, override_all),
-                    best_score(&games, l),
-                )
+                let playable = if patient_account {
+                    approved(self, l)
+                } else {
+                    is_unlocked(&games, l, override_all)
+                };
+                (l, playable, best_score(&games, l))
             })
             .collect();
         drop(games);
@@ -457,6 +463,7 @@ impl KinetismApp {
                             GameLevel::AppleTrace => "🍎",
                             GameLevel::PnfD1 => "🍉",
                             GameLevel::PnfD2 => "⚔",
+                            _ => "",
                         })
                         .size(34.0),
                     );
@@ -483,51 +490,191 @@ impl KinetismApp {
                         }
                     } else {
                         let prev = level.previous().map_or("", |p| p.short());
-                        ui.label(
-                            RichText::new(format!(
-                                "🔒 Score {UNLOCK_SCORE_PERCENT:.0}% on {prev} to unlock"
-                            ))
-                            .color(theme::WARN),
-                        );
+                        let text = if patient_account {
+                            "🔒 Not in your approved plan".to_string()
+                        } else {
+                            format!("🔒 Score {UNLOCK_SCORE_PERCENT:.0}% on {prev} to unlock")
+                        };
+                        ui.label(RichText::new(text).color(theme::WARN));
+                    }
+                });
+            }
+        });
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new("Level 2 and 3 reach games (3D)")
+                .size(18.0)
+                .strong(),
+        );
+        ui.label(ui::muted(
+            "Level 2 reduces gravity (table, lying down). Level 3 is active: hold, lift against gravity, everyday positions. Scored by targets reached, not by strength.",
+        ));
+        let reach_best: Vec<(GameLevel, Option<f64>, bool)> = {
+            let games = self.store.games_for(&patient.id);
+            GameLevel::REACH
+                .into_iter()
+                .chain(GameLevel::ACTIVE)
+                .map(|l| {
+                    let playable = !patient_account || approved(self, l);
+                    (l, best_score(&games, l), playable)
+                })
+                .collect()
+        };
+        ui.horizontal_wrapped(|ui| {
+            for (level, best, playable) in &reach_best {
+                ui::tinted_card(ui, theme::ACCENT, |ui| {
+                    ui.set_width(330.0);
+                    ui.label(RichText::new(level.title()).size(19.0).strong());
+                    ui.label(ui::muted(level.description()));
+                    ui.horizontal(|ui| {
+                        ui::stars(ui, best.map_or(0, crate::game::stars_for), 20.0);
+                        ui.label(ui::small(
+                            best.map_or("Not played yet".into(), |b| format!("Best {b:.0}%")),
+                        ));
+                    });
+                    if !*playable {
+                        ui.label(RichText::new("🔒 Not in your approved plan").color(theme::WARN));
+                    } else if ui::primary(ui, "Play").clicked() {
+                        start = Some(*level);
                     }
                 });
             }
         });
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.label("Reps per PNF round:");
-            for n in [5u32, 8, 10] {
+        // Round settings (2D view, bombs, override) are for the physiotherapist.
+        if !patient_account {
+            ui.horizontal(|ui| {
+                ui.label("Reps per PNF round:");
+                for n in [5u32, 8, 10] {
+                    if ui
+                        .selectable_label(self.store.settings.reps_per_round == n, n.to_string())
+                        .clicked()
+                    {
+                        self.store.settings.reps_per_round = n;
+                        self.store.save_cache();
+                    }
+                }
+                ui.separator();
+                ui.checkbox(&mut self.play.bombs, "Bombs off the diagonal (2D)");
+                ui.separator();
+                ui.checkbox(&mut self.play.view3d, "3D arm and fruit (levels 1-2)");
+                ui.separator();
+                let mut unlock = self.store.settings.physio_unlock_all;
                 if ui
-                    .selectable_label(self.store.settings.reps_per_round == n, n.to_string())
-                    .clicked()
+                    .checkbox(&mut unlock, "Physio override: unlock all levels")
+                    .changed()
                 {
-                    self.store.settings.reps_per_round = n;
+                    self.store.settings.physio_unlock_all = unlock;
                     self.store.save_cache();
                 }
-            }
-            ui.separator();
-            ui.checkbox(&mut self.play.bombs, "Bombs off the diagonal (2D)");
-            ui.separator();
-            ui.checkbox(&mut self.play.view3d, "3D arm and fruit (levels 1-2)");
-            ui.separator();
-            let mut unlock = self.store.settings.physio_unlock_all;
-            if ui
-                .checkbox(&mut unlock, "Physio override: unlock all levels")
-                .changed()
-            {
-                self.store.settings.physio_unlock_all = unlock;
-                self.store.save_cache();
-            }
-        });
+            });
+        }
+        if self.play.view3d && !patient_account {
+            self.rotation_assessment_settings(ui);
+        }
         if let Some(level) = start {
             self.start_game(level);
         }
+    }
+
+    /// Physiotherapist setting for 3D rounds: also assess forearm rotation.
+    /// Off by default; the limits are the physiotherapist's, per patient.
+    fn rotation_assessment_settings(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(
+                &mut self.play.assess_rotation,
+                "Assess forearm rotation (levels 1-2, 3D)",
+            );
+            if self.play.assess_rotation {
+                let rule = &mut self.play.rotation_rule;
+                ui.label("Expected:");
+                ui.selectable_value(
+                    &mut rule.expected,
+                    RotationDirection::Supination,
+                    "Supination",
+                );
+                ui.selectable_value(
+                    &mut rule.expected,
+                    RotationDirection::Pronation,
+                    "Pronation",
+                );
+                ui.add(egui::Slider::new(&mut rule.min_deg, 1.0..=170.0).text("at least °"));
+                ui.add(egui::Slider::new(&mut rule.max_deg, 1.0..=180.0).text("at most °"));
+                rule.max_deg = rule.max_deg.max(rule.min_deg);
+            }
+        });
+        if self.play.assess_rotation {
+            ui.label(ui::small(
+                "Scored separately from the path and fruit, never part of the score or an MMT grade. No limit is right for every patient: set it for this one.",
+            ));
+            if !self.simulated() && !self.tracker.has_rotation_calibration() {
+                ui::chip(
+                    ui,
+                    "Set the forearm neutral first (button in the game or the 3D view)",
+                    theme::WARN,
+                );
+            }
+        }
+    }
+
+    /// The approved, current plan item for a level, if the patient has one.
+    pub(crate) fn approved_item(
+        &self,
+        patient_id: &str,
+        level: GameLevel,
+    ) -> Option<crate::supabase::plans::PlanItem> {
+        let key = crate::supabase::sync::exercise_key(level)?;
+        let now = chrono::Utc::now();
+        self.store
+            .plans_for(patient_id)
+            .into_iter()
+            .find(|p| p.is_playable(now))?
+            .items
+            .iter()
+            .find(|i| i.exercise_key == key)
+            .cloned()
+    }
+
+    /// Repetitions of a round: the approved plan item's prescription when the
+    /// round is played against one, otherwise the default.
+    pub(crate) fn round_reps(&self, default: u32) -> u32 {
+        self.play
+            .plan_item
+            .as_ref()
+            .and_then(|i| i.reps)
+            .filter(|r| *r > 0)
+            .unwrap_or(default)
     }
 
     pub(crate) fn start_game(&mut self, level: GameLevel) {
         let Some(patient) = self.current_patient() else {
             return;
         };
+        // A patient account plays only what the physiotherapist approved.
+        self.play.plan_item = None;
+        if self.is_patient_account() {
+            match self.approved_item(&patient.id, level) {
+                Some(item)
+                    if item.assistance_mode == "supervised_resistance"
+                        && !self.measure.test.supervisor_present =>
+                {
+                    self.toast(
+                        "This exercise has resistance. Your physiotherapist must be here: confirm it under Caregiver instructions.",
+                        true,
+                    );
+                    return;
+                }
+                Some(item) => self.play.plan_item = Some(item),
+                None => {
+                    self.toast(
+                        "This exercise is not in your approved plan. Ask your physiotherapist.",
+                        true,
+                    );
+                    return;
+                }
+            }
+        }
         let rom = self
             .store
             .records_for(&patient.id)
@@ -540,9 +687,21 @@ impl KinetismApp {
         self.play.unlocked = None;
         self.play.paused = false;
         self.play.fx = Fx::default();
-        let three_d = self.play.view3d && level != GameLevel::AppleTrace;
-        let mut game = if three_d {
-            Game::new_3d(level, self.side(), rom, self.store.settings.reps_per_round)
+        // A patient account always plays the 3D rounds; the 2D view is a
+        // physiotherapist option.
+        let three_d = self.play.view3d || self.is_patient_account();
+        let mut game = if level.is_reach() {
+            Game::new_reach(level, self.side(), rom, self.round_reps(REACH_REPS))
+        } else if three_d && level == GameLevel::AppleTrace {
+            Game::new_apple_3d(self.side(), rom)
+        } else if three_d {
+            Game::new_3d(
+                level,
+                self.side(),
+                rom,
+                self.round_reps(self.store.settings.reps_per_round),
+                self.play.assess_rotation.then_some(self.play.rotation_rule),
+            )
         } else {
             Game::new(
                 level,
@@ -554,6 +713,7 @@ impl KinetismApp {
             )
         };
         self.lab.push_trail(None);
+        self.lab.last_rep = None;
         game.practice = self.practice_only();
         // The simulator plays the matching reference movement for 3D rounds. It
         // first holds a neutral forward pose while the forearm neutral is captured,
@@ -580,6 +740,21 @@ impl KinetismApp {
                 GameLevel::PnfD1 => "Level one. Slice from your hip up across to the opposite ear.",
                 GameLevel::PnfD2 => {
                     "Level two. Draw your sword: slice from the opposite hip up and out."
+                }
+                GameLevel::Tabletop => {
+                    "Tabletop sliding. Slide your hand along the table to each glowing target."
+                }
+                GameLevel::Supine => {
+                    "Supine lift. Lift your arm forward to each glowing target, then lower it."
+                }
+                GameLevel::Isometric => {
+                    "Isometric hold. Move to the target and hold your arm still."
+                }
+                GameLevel::AntiGravity => {
+                    "Anti-gravity raise. Lift your arm out to the side to each target."
+                }
+                GameLevel::Functional => {
+                    "Functional reach. Move your arm to each everyday position."
                 }
             },
             true,
@@ -631,6 +806,20 @@ impl KinetismApp {
             _ => {}
         }
 
+        if matches!(
+            self.play.game.as_ref().map(|g| &g.mode),
+            Some(Mode::Reach(_))
+        ) {
+            self.game_canvas_reach(ui);
+            return;
+        }
+        if matches!(
+            self.play.game.as_ref().map(|g| &g.mode),
+            Some(Mode::Apple3d(_))
+        ) {
+            self.game_canvas_apple3d(ui);
+            return;
+        }
         if matches!(
             self.play.game.as_ref().map(|g| &g.mode),
             Some(Mode::Pnf3d(_))
@@ -760,7 +949,7 @@ impl KinetismApp {
                 }
             }
             // Drawn by the 3D canvas (`game_canvas_3d`), never here.
-            Mode::Pnf3d(_) => instruction = String::new(),
+            Mode::Pnf3d(_) | Mode::Reach(_) | Mode::Apple3d(_) => instruction = String::new(),
             Mode::Pnf(round) => {
                 let path = round.path;
                 let guide: Vec<Pos2> = (0..=40)
@@ -876,7 +1065,7 @@ impl KinetismApp {
                 crate::game::APPLES_PER_ROUND
             ),
             Mode::Pnf(r) => format!("Combo x{}  ·  Bombs {}", r.combo, r.bombs_hit),
-            Mode::Pnf3d(_) => String::new(),
+            Mode::Pnf3d(_) | Mode::Reach(_) | Mode::Apple3d(_) => String::new(),
         };
         hud(
             progress,
@@ -1011,6 +1200,11 @@ impl KinetismApp {
                         if ui::secondary(ui, "Levels").clicked() {
                             self.play.game = None;
                         }
+                        if saved && ui::secondary(ui, "Finish session").clicked() {
+                            self.play.game = None;
+                            self.play.result = None;
+                            self.screen = Screen::Summary;
+                        }
                     });
                 });
             });
@@ -1022,6 +1216,9 @@ impl KinetismApp {
 }
 
 /// Visual, audio and persistence side effects of game events.
+/// Repetitions of the four-target sequence in a reach round.
+const REACH_REPS: u32 = 3;
+
 pub fn apply_event(app: &mut KinetismApp, event: GameEvent) {
     let level = app.play.level;
     let cut_angle = {
@@ -1094,6 +1291,17 @@ pub fn apply_event(app: &mut KinetismApp, event: GameEvent) {
                 .popup([pos[0], pos[1] + 0.12], "BOOM -20", [255, 120, 80], true);
             app.voice.say("Careful! Stay on the diagonal.", true);
         }
+        GameEvent::TargetReached => {}
+        GameEvent::Apple3dDone { score } => {
+            app.voice.say(
+                if score >= 0.9 {
+                    "Perfect apple!"
+                } else {
+                    "Apple done!"
+                },
+                true,
+            );
+        }
         GameEvent::ReachedTop => {
             app.play
                 .fx
@@ -1119,7 +1327,11 @@ pub fn apply_event(app: &mut KinetismApp, event: GameEvent) {
             let Some(game) = app.play.game.as_ref() else {
                 return;
             };
-            let session = game.to_session(&patient, chrono::Utc::now());
+            let mut session = game.to_session(&patient, chrono::Utc::now());
+            if let Some(item) = &app.play.plan_item {
+                session.plan_item_id = Some(item.id.clone());
+                session.assistance_mode = Some(item.assistance_mode.clone());
+            }
             if game.practice || app.practice_only() {
                 // Shown, but neither saved nor unlocking: the simulator is not the patient.
                 app.play.unlocked = None;
@@ -1133,6 +1345,10 @@ pub fn apply_event(app: &mut KinetismApp, event: GameEvent) {
             let was_unlocked = next
                 .is_none_or(|n| is_unlocked(&app.store.games_for(&patient.id), n, override_all));
             app.store.add_game(session.clone());
+            // The supervisor confirmation covers one resistance round only.
+            if session.assistance_mode.as_deref() == Some("supervised_resistance") {
+                app.measure.test.supervisor_present = false;
+            }
             let now_unlocked = next
                 .is_some_and(|n| is_unlocked(&app.store.games_for(&patient.id), n, override_all));
             app.play.unlocked = (!was_unlocked && now_unlocked).then_some(next).flatten();

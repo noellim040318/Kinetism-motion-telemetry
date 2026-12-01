@@ -8,10 +8,27 @@
 pub mod firestore;
 
 use crate::clinical::Side;
+use crate::grading::SuggestedItem;
 use crate::model::{GameSession, MeasurementRecord, Patient};
+use crate::supabase::client::SupabaseClient;
+use crate::supabase::invites::{self, ClaimStatus, Invite, NewInvite};
+use crate::supabase::physio::{self, Action, Message, Notice};
+use crate::supabase::plans::{self, Plan};
+use crate::supabase::sync::{self, SyncItem};
 use chrono::{DateTime, Utc};
 use firestore::{Fields, FirestoreClient};
 use serde::{Deserialize, Serialize};
+
+/// Where a played round is on its way to the database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GameUpload {
+    /// Played without an approved plan item: kept on this device only.
+    DeviceOnly,
+    Waiting,
+    Uploaded,
+    /// The database refused it; it stays on this device.
+    Refused,
+}
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -71,6 +88,9 @@ struct CacheFile {
     games: Vec<GameSession>,
     pending: Vec<PendingWrite>,
     settings: Settings,
+    /// Uploads waiting for Supabase; survives a restart.
+    #[serde(default)]
+    outbox: Vec<SyncItem>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -85,6 +105,23 @@ pub struct SyncStatus {
 enum Request {
     Refresh,
     Write(PendingWrite),
+}
+
+enum RemoteRequest {
+    Pull,
+    Act(Action),
+    ProposePlan {
+        patient_id: String,
+        rationale: String,
+        items: Vec<SuggestedItem>,
+    },
+    Push(Box<SyncItem>),
+    CreateInvite {
+        patient_id: String,
+    },
+    ClaimInvite {
+        code: String,
+    },
 }
 
 enum Event {
@@ -105,14 +142,63 @@ enum Event {
         message: String,
     },
     PullFailed(String),
+    RemotePulled {
+        patients: Vec<Patient>,
+        records: Vec<MeasurementRecord>,
+    },
+    RemotePlans(Vec<Plan>),
+    RemoteGames(Vec<GameSession>),
+    RemoteExtras(physio::Extras),
+    ActionDone(Result<String, String>),
+    PlanProposed(Result<(), String>),
+    InviteCreated(Result<NewInvite, String>),
+    InviteClaimed(Result<ClaimStatus, String>),
+    RemotePushed {
+        id: String,
+    },
+    RemotePushFailed {
+        id: String,
+        message: String,
+        retryable: bool,
+    },
 }
 
 pub struct DataStore {
     pub patients: Vec<Patient>,
     pub records: Vec<MeasurementRecord>,
     pub games: Vec<GameSession>,
+    /// Exercise plans visible to this account (Supabase mode only).
+    pub plans: Vec<Plan>,
+    /// A plan proposal is being sent.
+    pub plan_busy: bool,
+    pub plan_error: Option<String>,
+    pub messages: Vec<Message>,
+    pub notices: Vec<Notice>,
+    /// Patient record id to the patient's login id, needed to send a message.
+    pub patient_logins: std::collections::HashMap<String, String>,
+    /// Patient record id to the assigned physiotherapist's profile id.
+    pub patient_physios: std::collections::HashMap<String, String>,
+    /// Invitations of this physiotherapist's patients (never the codes).
+    pub invites: Vec<Invite>,
+    /// The code just created. Held in memory only, shown once, never saved.
+    pub new_invite: Option<NewInvite>,
+    pub invite_busy: bool,
+    pub invite_error: Option<String>,
+    /// An invitation code the patient entered is being checked.
+    pub claim_busy: bool,
+    pub claim_result: Option<Result<ClaimStatus, String>>,
+    /// A physiotherapist action is in flight.
+    pub action_busy: bool,
+    /// Result of the last action: Ok(confirmation) or Err(reason).
+    pub action_result: Option<Result<String, String>>,
     pub settings: Settings,
     pending: Vec<PendingWrite>,
+    /// Supabase uploads not yet acknowledged, and the ones currently in flight.
+    outbox: Vec<SyncItem>,
+    outbox_in_flight: std::collections::HashSet<String>,
+    /// Uploads the backend refused for good (policy, bad data): kept, not retried.
+    outbox_rejected: std::collections::HashSet<String>,
+    remote: Option<UnboundedSender<RemoteRequest>>,
     /// Sequence number for the next queued write.
     next_seq: u64,
     status: SyncStatus,
@@ -220,8 +306,27 @@ impl DataStore {
             patients: cache.patients,
             records: cache.records,
             games: cache.games,
+            plans: Vec::new(),
+            plan_busy: false,
+            plan_error: None,
+            messages: Vec::new(),
+            notices: Vec::new(),
+            patient_logins: Default::default(),
+            patient_physios: Default::default(),
+            invites: Vec::new(),
+            new_invite: None,
+            invite_busy: false,
+            invite_error: None,
+            claim_busy: false,
+            claim_result: None,
+            action_busy: false,
+            action_result: None,
             settings: cache.settings,
             pending: cache.pending,
+            outbox: cache.outbox,
+            outbox_in_flight: Default::default(),
+            outbox_rejected: Default::default(),
+            remote: None,
             next_seq,
             status: SyncStatus {
                 enabled: project_id.is_some(),
@@ -255,12 +360,36 @@ impl DataStore {
         store
     }
 
+    /// Sync with Supabase as the signed-in user instead of Firestore. The
+    /// local cache and queued uploads stay on this computer until acknowledged.
+    pub fn open_supabase(
+        runtime: &tokio::runtime::Handle,
+        ctx: eframe::egui::Context,
+        client: SupabaseClient,
+        cache_path: PathBuf,
+    ) -> Self {
+        let mut store = Self::open(runtime, ctx, None, cache_path);
+        let (req_tx, req_rx) = unbounded_channel();
+        let (ev_tx, ev_rx) = unbounded_channel();
+        runtime.spawn(remote_worker(client, req_rx, ev_tx, store.ctx.clone()));
+        store.remote = Some(req_tx);
+        store.events = Some(ev_rx);
+        store.status.enabled = true;
+        store.refresh();
+        store.flush_pending();
+        store
+    }
+
+    pub fn context(&self) -> eframe::egui::Context {
+        self.ctx.clone()
+    }
+
     pub fn status(&self) -> &SyncStatus {
         &self.status
     }
 
     pub fn pending_count(&self) -> usize {
-        self.pending.len()
+        self.pending.len() + self.outbox.len()
     }
 
     pub fn cache_error(&self) -> Option<&str> {
@@ -279,10 +408,42 @@ impl DataStore {
         {
             self.status.loading = true;
         }
+        if let Some(tx) = &self.remote
+            && tx.send(RemoteRequest::Pull).is_ok()
+        {
+            self.status.loading = true;
+        }
         self.last_pull = Instant::now();
     }
 
+    fn flush_outbox(&mut self) {
+        let Some(tx) = &self.remote else {
+            return;
+        };
+        for item in &self.outbox {
+            let id = item.id().to_string();
+            if self.outbox_rejected.contains(&id) || !self.outbox_in_flight.insert(id) {
+                continue;
+            }
+            let _ = tx.send(RemoteRequest::Push(Box::new(item.clone())));
+        }
+        self.last_retry = Instant::now();
+    }
+
+    /// Queue an upload, replacing an older one for the same item.
+    fn enqueue_remote(&mut self, item: SyncItem) {
+        if self.remote.is_none() {
+            return;
+        }
+        self.outbox.retain(|i| i.id() != item.id());
+        self.outbox_rejected.remove(item.id());
+        self.outbox.push(item);
+        self.flush_outbox();
+        self.save_cache();
+    }
+
     fn flush_pending(&mut self) {
+        self.flush_outbox();
         let Some(tx) = &self.requests else {
             return;
         };
@@ -349,6 +510,89 @@ impl DataStore {
                     self.status.loading = false;
                     self.status.last_error = Some(message);
                 }
+                Event::RemotePulled { patients, records } => {
+                    self.merge_supabase(patients, records);
+                    self.status.loading = false;
+                    self.status.last_pull = Some(Utc::now());
+                    self.status.last_error = None;
+                    changed = true;
+                }
+                Event::RemotePlans(plans) => {
+                    self.plans = plans;
+                }
+                Event::RemoteGames(games) => {
+                    self.merge_supabase_games(games);
+                    changed = true;
+                }
+                Event::RemoteExtras(extras) => {
+                    self.messages = extras.messages;
+                    self.notices = extras.notices;
+                    self.patient_logins = extras.logins;
+                    self.patient_physios = extras.physios;
+                    self.invites = extras.invites;
+                }
+                Event::ActionDone(result) => {
+                    self.action_busy = false;
+                    let done = matches!(&result, Ok(text) if !text.is_empty());
+                    if result.is_err() || done {
+                        self.action_result = Some(result);
+                    }
+                    // Show the new state straight away.
+                    self.status.loading = false;
+                    self.refresh();
+                }
+                Event::InviteCreated(result) => {
+                    self.invite_busy = false;
+                    match result {
+                        Ok(invite) => {
+                            self.invite_error = None;
+                            self.new_invite = Some(invite);
+                            self.status.loading = false;
+                            self.refresh();
+                        }
+                        Err(message) => self.invite_error = Some(message),
+                    }
+                }
+                Event::InviteClaimed(result) => {
+                    self.claim_busy = false;
+                    let linked = matches!(result, Ok(ClaimStatus::Linked { .. }));
+                    self.claim_result = Some(result);
+                    if linked {
+                        // The patient record is readable now: fetch it.
+                        self.status.loading = false;
+                        self.refresh();
+                    }
+                }
+                Event::PlanProposed(result) => {
+                    self.plan_busy = false;
+                    match result {
+                        Ok(()) => {
+                            self.plan_error = None;
+                            self.status.loading = false;
+                            self.refresh();
+                        }
+                        Err(message) => self.plan_error = Some(message),
+                    }
+                }
+                Event::RemotePushed { id } => {
+                    self.outbox_in_flight.remove(&id);
+                    self.outbox.retain(|i| i.id() != id);
+                    if self.outbox.is_empty() {
+                        self.status.last_error = None;
+                    }
+                    changed = true;
+                }
+                Event::RemotePushFailed {
+                    id,
+                    message,
+                    retryable,
+                } => {
+                    self.outbox_in_flight.remove(&id);
+                    if !retryable {
+                        self.outbox_rejected.insert(id);
+                    }
+                    self.status.last_error = Some(message);
+                }
             }
         }
         if self.status.enabled {
@@ -381,7 +625,16 @@ impl DataStore {
             .pending
             .iter()
             .any(|w| !w.in_flight)
-            .then_some(self.last_retry + RETRY_EVERY);
+            .then_some(self.last_retry + RETRY_EVERY)
+            .or_else(|| {
+                self.outbox
+                    .iter()
+                    .any(|i| {
+                        !self.outbox_in_flight.contains(i.id())
+                            && !self.outbox_rejected.contains(i.id())
+                    })
+                    .then_some(self.last_retry + RETRY_EVERY)
+            });
         pull.into_iter()
             .chain(retry)
             .min()
@@ -424,6 +677,73 @@ impl DataStore {
         self.sort();
     }
 
+    /// Pulled copies replace local ones, except items still waiting to upload.
+    fn merge_supabase(&mut self, patients: Vec<Patient>, records: Vec<MeasurementRecord>) {
+        let queued = |id: &str| self.outbox.iter().any(|i| i.id() == id);
+        let keep_patients: Vec<Patient> = self
+            .patients
+            .iter()
+            .filter(|p| queued(&p.id))
+            .cloned()
+            .collect();
+        let keep_records: Vec<MeasurementRecord> = self
+            .records
+            .iter()
+            .filter(|r| queued(&r.id))
+            .cloned()
+            .collect();
+        // Names are not stored on measurements: take them from the patient.
+        let mut records = records;
+        for r in &mut records {
+            if let Some(p) = patients.iter().find(|p| p.id == r.patient_id) {
+                r.patient_name = p.name.clone();
+                if let Some(arm) = p.arm {
+                    r.arm = arm;
+                }
+            }
+        }
+        self.patients = patients;
+        self.records = records;
+        for p in keep_patients {
+            match self.patients.iter_mut().find(|x| x.id == p.id) {
+                Some(existing) => *existing = p,
+                None => self.patients.push(p),
+            }
+        }
+        for r in keep_records {
+            match self.records.iter_mut().find(|x| x.id == r.id) {
+                Some(existing) => *existing = r,
+                None => self.records.push(r),
+            }
+        }
+        self.sort();
+    }
+
+    /// Server sessions replace local ones, except rounds still waiting to upload.
+    /// Local-only rounds (played without a plan, e.g. by a physiotherapist) stay.
+    fn merge_supabase_games(&mut self, remote: Vec<GameSession>) {
+        let keep: Vec<GameSession> = self
+            .games
+            .iter()
+            .filter(|g| g.plan_item_id.is_none() || self.outbox.iter().any(|i| i.id() == g.id))
+            .cloned()
+            .collect();
+        let mut games = remote;
+        for g in &mut games {
+            if let Some(p) = self.patients.iter().find(|p| p.id == g.patient_id) {
+                g.patient_name = p.name.clone();
+            }
+        }
+        for g in keep {
+            match games.iter_mut().find(|x| x.id == g.id) {
+                Some(existing) => *existing = g,
+                None => games.push(g),
+            }
+        }
+        self.games = games;
+        self.sort();
+    }
+
     fn sort(&mut self) {
         self.patients
             .sort_by_key(|p| std::cmp::Reverse(p.updated_at));
@@ -433,6 +753,10 @@ impl DataStore {
     }
 
     fn enqueue(&mut self, collection: &str, id: &str, fields: Fields, merge: bool) {
+        // Supabase mode has its own outbox: nothing is queued for Firestore.
+        if self.remote.is_some() {
+            return;
+        }
         self.pending
             .retain(|w| !(w.collection == collection && w.id == id));
         let seq = self.next_seq;
@@ -457,25 +781,139 @@ impl DataStore {
             None => self.patients.insert(0, patient),
         }
         self.enqueue(firestore::PATIENTS, &id, fields, true);
+        if let Some(p) = self.patient(&id).cloned() {
+            self.enqueue_remote(SyncItem::Patient(p));
+        }
     }
 
     pub fn add_record(&mut self, record: MeasurementRecord) {
         let fields = firestore::record_to_fields(&record);
         let id = record.id.clone();
         self.records.retain(|r| r.id != id);
-        self.records.insert(0, record);
+        self.records.insert(0, record.clone());
         self.enqueue(firestore::RECORDS, &id, fields, false);
+        self.enqueue_remote(SyncItem::Record(record));
     }
 
     pub fn add_game(&mut self, game: GameSession) {
         let fields = firestore::game_to_fields(&game);
         let id = game.id.clone();
-        self.games.insert(0, game);
+        self.games.insert(0, game.clone());
         self.enqueue(firestore::GAMES, &id, fields, false);
+        // Only a round played against an approved plan item can be uploaded.
+        if game.plan_item_id.is_some() {
+            self.enqueue_remote(SyncItem::Game(Box::new(game)));
+        }
+    }
+
+    /// Run a physiotherapist action. The database decides whether it is allowed.
+    pub fn act(&mut self, action: Action) {
+        let Some(tx) = &self.remote else {
+            self.action_result = Some(Err("This needs the online account.".into()));
+            return;
+        };
+        if self.action_busy {
+            return;
+        }
+        if tx.send(RemoteRequest::Act(action)).is_ok() {
+            self.action_busy = true;
+            self.action_result = None;
+        }
+    }
+
+    pub fn messages_for(&self, patient_id: &str) -> Vec<&Message> {
+        self.messages
+            .iter()
+            .filter(|m| m.patient_id == patient_id)
+            .collect()
+    }
+
+    /// Plans of one patient, newest first.
+    pub fn plans_for(&self, patient_id: &str) -> Vec<&Plan> {
+        self.plans
+            .iter()
+            .filter(|p| p.patient_id == patient_id)
+            .collect()
+    }
+
+    /// Send a plan proposal. It needs a connection: the plan id and version
+    /// come from the server, and the plan stays pending until a physiotherapist
+    /// decides.
+    /// Create an invitation for a patient record (physiotherapist, online).
+    pub fn create_invite(&mut self, patient_id: &str) {
+        let Some(tx) = &self.remote else {
+            self.invite_error = Some("Invitations need the online account.".into());
+            return;
+        };
+        if self.invite_busy {
+            return;
+        }
+        let request = RemoteRequest::CreateInvite {
+            patient_id: patient_id.into(),
+        };
+        if tx.send(request).is_ok() {
+            self.invite_busy = true;
+            self.invite_error = None;
+            self.new_invite = None;
+        }
+    }
+
+    /// Check an invitation code the patient typed.
+    pub fn claim_invite(&mut self, code: &str) {
+        let Some(tx) = &self.remote else {
+            self.claim_result = Some(Err("Entering a code needs the online account.".into()));
+            return;
+        };
+        if self.claim_busy {
+            return;
+        }
+        let request = RemoteRequest::ClaimInvite { code: code.into() };
+        if tx.send(request).is_ok() {
+            self.claim_busy = true;
+            self.claim_result = None;
+        }
+    }
+
+    /// Forget the code shown after creating an invitation.
+    pub fn dismiss_invite(&mut self) {
+        self.new_invite = None;
+    }
+
+    pub fn propose_plan(&mut self, patient_id: &str, rationale: &str, items: Vec<SuggestedItem>) {
+        let Some(tx) = &self.remote else {
+            self.plan_error = Some("Plans need the online account.".into());
+            return;
+        };
+        if self.plan_busy {
+            return;
+        }
+        let request = RemoteRequest::ProposePlan {
+            patient_id: patient_id.into(),
+            rationale: rationale.into(),
+            items,
+        };
+        if tx.send(request).is_ok() {
+            self.plan_busy = true;
+            self.plan_error = None;
+        }
+    }
+
+    /// Upload state of a played round: not queued, waiting, or refused.
+    pub fn game_upload(&self, game: &GameSession) -> GameUpload {
+        // Without the online account nothing is ever queued for upload.
+        if game.plan_item_id.is_none() || self.remote.is_none() {
+            GameUpload::DeviceOnly
+        } else if self.outbox_rejected.contains(&game.id) {
+            GameUpload::Refused
+        } else if self.outbox.iter().any(|i| i.id() == game.id) {
+            GameUpload::Waiting
+        } else {
+            GameUpload::Uploaded
+        }
     }
 
     pub fn is_record_pending(&self, id: &str) -> bool {
-        self.is_pending(firestore::RECORDS, id)
+        self.is_pending(firestore::RECORDS, id) || self.outbox.iter().any(|i| i.id() == id)
     }
 
     pub fn save_cache(&mut self) {
@@ -488,6 +926,7 @@ impl DataStore {
             games: self.games.clone(),
             pending: self.pending.clone(),
             settings: self.settings.clone(),
+            outbox: self.outbox.clone(),
         };
         let result = (|| -> std::io::Result<()> {
             if let Some(parent) = self.cache_path.parent() {
@@ -586,6 +1025,92 @@ async fn worker(
         };
         if events.send(event).is_err() {
             return;
+        }
+        ctx.request_repaint();
+    }
+}
+
+/// A readable reason. A missing function means the invitation migration has
+/// not been applied to the project yet.
+fn invite_error_text(e: &crate::supabase::client::SbError) -> String {
+    use crate::supabase::client::ErrorKind;
+    match e.kind {
+        ErrorKind::NotFound => {
+            "Invitations are not set up in the database yet. Ask the project administrator.".into()
+        }
+        _ => e.message.clone(),
+    }
+}
+
+async fn remote_worker(
+    client: SupabaseClient,
+    mut requests: UnboundedReceiver<RemoteRequest>,
+    events: UnboundedSender<Event>,
+    ctx: eframe::egui::Context,
+) {
+    while let Some(request) = requests.recv().await {
+        let mut out = Vec::new();
+        match request {
+            RemoteRequest::Pull => match sync::pull(&client).await {
+                Ok((patients, records)) => {
+                    out.push(Event::RemotePulled { patients, records });
+                    match plans::pull_plans(&client).await {
+                        Ok(plans) => out.push(Event::RemotePlans(plans)),
+                        Err(e) => out.push(Event::PullFailed(e.message)),
+                    }
+                    match sync::pull_games(&client).await {
+                        Ok(games) => out.push(Event::RemoteGames(games)),
+                        Err(e) => out.push(Event::PullFailed(e.message)),
+                    }
+                    // Messages and notices are secondary: a failure here keeps the rest.
+                    if let Ok(extras) = physio::pull_extras(&client).await {
+                        out.push(Event::RemoteExtras(extras));
+                    }
+                }
+                Err(e) => out.push(Event::PullFailed(e.message)),
+            },
+            RemoteRequest::Act(action) => out.push(Event::ActionDone(
+                physio::run(&client, &action).await.map_err(|e| e.message),
+            )),
+            RemoteRequest::CreateInvite { patient_id } => out.push(Event::InviteCreated(
+                invites::create(&client, &patient_id)
+                    .await
+                    .map_err(|e| invite_error_text(&e)),
+            )),
+            RemoteRequest::ClaimInvite { code } => out.push(Event::InviteClaimed(
+                invites::claim(&client, &code)
+                    .await
+                    .map_err(|e| invite_error_text(&e)),
+            )),
+            RemoteRequest::ProposePlan {
+                patient_id,
+                rationale,
+                items,
+            } => out.push(Event::PlanProposed(
+                plans::propose(&client, &patient_id, &rationale, &items)
+                    .await
+                    .map_err(|e| e.message),
+            )),
+            RemoteRequest::Push(item) => {
+                let id = item.id().to_string();
+                out.push(match sync::push(&client, &item).await {
+                    Ok(()) => Event::RemotePushed { id },
+                    Err(e) => Event::RemotePushFailed {
+                        id,
+                        retryable: e.is_retryable(),
+                        message: if e.is_retryable() {
+                            format!("{} - will retry", e.message)
+                        } else {
+                            e.message
+                        },
+                    },
+                });
+            }
+        }
+        for event in out {
+            if events.send(event).is_err() {
+                return;
+            }
         }
         ctx.request_repaint();
     }
@@ -717,6 +1242,7 @@ mod tests {
             mmt_rationale: "test".into(),
             mmt_source: MmtSource::Auto,
             auto_mmt_grade: Some(grade),
+            mmt_modifier: None,
             attempt_number: 1,
             elbow_flexion_degrees: None,
             plane_degrees: None,
@@ -745,6 +1271,8 @@ mod tests {
             max_elevation_deg: 45.0,
             recorded_at: Some(Utc::now()),
             source: crate::model::SOURCE_DESKTOP.into(),
+            plan_item_id: None,
+            assistance_mode: None,
         }
     }
 
@@ -845,6 +1373,29 @@ mod tests {
             .find(|w| w.collection == firestore::RECORDS && w.id == id)
             .map(|w| w.seq)
             .expect("a queued write")
+    }
+
+    #[test]
+    fn a_planned_round_is_waiting_online_and_device_only_offline() {
+        let runtime = runtime();
+        let dir = test_dir("game-upload");
+        let mut store = open(&dir, &runtime);
+        let mut planned = game("planned");
+        planned.plan_item_id = Some("item".into());
+        store.add_game(planned.clone());
+        assert_eq!(store.game_upload(&planned), GameUpload::DeviceOnly);
+        let (tx, _rx) = unbounded_channel();
+        store.remote = Some(tx);
+        let mut second = game("second");
+        second.plan_item_id = Some("item".into());
+        store.add_game(second.clone());
+        assert_eq!(store.game_upload(&second), GameUpload::Waiting);
+        store.outbox_rejected.insert("second".into());
+        assert_eq!(store.game_upload(&second), GameUpload::Refused);
+        store.outbox.clear();
+        store.outbox_rejected.clear();
+        assert_eq!(store.game_upload(&second), GameUpload::Uploaded);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1491,6 +2042,314 @@ mod tests {
             "the cache is not overwritten even after the lock is released"
         );
         assert!(backups(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A store wired to a stand-in Supabase worker: pushes are captured here.
+    fn supabase_store(
+        dir: &Path,
+        runtime: &tokio::runtime::Runtime,
+    ) -> (
+        DataStore,
+        UnboundedReceiver<RemoteRequest>,
+        UnboundedSender<Event>,
+    ) {
+        let mut store = open(dir, runtime);
+        let (req_tx, req_rx) = unbounded_channel();
+        let (ev_tx, ev_rx) = unbounded_channel();
+        store.remote = Some(req_tx);
+        store.events = Some(ev_rx);
+        store.status.enabled = true;
+        (store, req_rx, ev_tx)
+    }
+
+    fn pushed_ids(rx: &mut UnboundedReceiver<RemoteRequest>) -> Vec<String> {
+        let mut ids = Vec::new();
+        while let Ok(RemoteRequest::Push(item)) = rx.try_recv() {
+            ids.push(item.id().to_string());
+        }
+        ids
+    }
+
+    fn drain(rx: &mut UnboundedReceiver<RemoteRequest>) -> Vec<RemoteRequest> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    fn invite() -> NewInvite {
+        NewInvite {
+            patient_id: "p1".into(),
+            code: "A1B2-C3D4-E5F6-0718-293A-4B5C".into(),
+            expires_at: Utc::now() + chrono::Duration::days(7),
+        }
+    }
+
+    #[test]
+    fn creating_an_invitation_sends_one_request_and_keeps_the_code_in_memory_only() {
+        let dir = test_dir("invite-create");
+        let rt = runtime();
+        let (mut store, mut rx, tx) = supabase_store(&dir, &rt);
+        drain(&mut rx);
+        store.create_invite("p1");
+        store.create_invite("p1");
+        let sent = drain(&mut rx);
+        assert_eq!(sent.len(), 1, "no second request while one is in flight");
+        assert!(
+            matches!(&sent[0], RemoteRequest::CreateInvite { patient_id } if patient_id == "p1")
+        );
+        assert!(store.invite_busy);
+
+        tx.send(Event::InviteCreated(Ok(invite()))).unwrap();
+        store.poll();
+        assert!(!store.invite_busy);
+        assert_eq!(
+            store.new_invite.as_ref().map(|i| i.patient_id.as_str()),
+            Some("p1")
+        );
+        // The code is a credential: it must never reach the cache file.
+        store.save_cache();
+        let cache = std::fs::read_to_string(&store.cache_path).unwrap_or_default();
+        assert!(
+            !cache.contains("A1B2"),
+            "the invitation code was written to disk"
+        );
+        store.dismiss_invite();
+        assert!(store.new_invite.is_none());
+
+        tx.send(Event::InviteCreated(Err("not allowed".into())))
+            .unwrap();
+        store.poll();
+        assert_eq!(store.invite_error.as_deref(), Some("not allowed"));
+        assert!(store.new_invite.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_linked_claim_refreshes_the_data_and_a_refused_one_does_not() {
+        let dir = test_dir("invite-claim");
+        let rt = runtime();
+        let (mut store, mut rx, tx) = supabase_store(&dir, &rt);
+        drain(&mut rx);
+        store.status.loading = false;
+        store.claim_invite("A1B2-C3D4-E5F6-0718-293A-4B5C");
+        assert!(store.claim_busy);
+        assert!(matches!(
+            drain(&mut rx).as_slice(),
+            [RemoteRequest::ClaimInvite { .. }]
+        ));
+
+        tx.send(Event::InviteClaimed(Ok(ClaimStatus::Invalid)))
+            .unwrap();
+        store.poll();
+        assert!(!store.claim_busy);
+        assert!(matches!(store.claim_result, Some(Ok(ClaimStatus::Invalid))));
+        assert!(
+            !drain(&mut rx)
+                .iter()
+                .any(|r| matches!(r, RemoteRequest::Pull)),
+            "nothing to fetch after a refused code"
+        );
+
+        tx.send(Event::InviteClaimed(Ok(ClaimStatus::Linked {
+            patient_id: "p1".into(),
+        })))
+        .unwrap();
+        store.poll();
+        assert!(
+            drain(&mut rx)
+                .iter()
+                .any(|r| matches!(r, RemoteRequest::Pull)),
+            "the patient record is fetched once linked"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn without_the_online_account_invitations_say_so_instead_of_doing_nothing() {
+        let dir = test_dir("invite-offline");
+        let rt = runtime();
+        let mut store = open(&dir, &rt);
+        store.create_invite("p1");
+        assert!(store.invite_error.is_some());
+        store.claim_invite("A1B2-C3D4-E5F6-0718-293A-4B5C");
+        assert!(matches!(store.claim_result, Some(Err(_))));
+        assert!(!store.invite_busy && !store.claim_busy);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_saved_record_is_queued_once_and_survives_a_restart_until_acknowledged() {
+        let dir = test_dir("sb-outbox");
+        let rt = runtime();
+        let (mut store, mut rx, tx) = supabase_store(&dir, &rt);
+        store.add_record(record("r1", 2, Some(Utc::now())));
+        assert_eq!(pushed_ids(&mut rx), vec!["r1"]);
+        assert_eq!(store.pending_count(), 1);
+        store.flush_pending();
+        assert!(
+            pushed_ids(&mut rx).is_empty(),
+            "no duplicate while in flight"
+        );
+        drop(store);
+
+        let (mut store, mut rx, tx2) = supabase_store(&dir, &rt);
+        assert_eq!(store.pending_count(), 1, "the upload was kept on disk");
+        store.flush_pending();
+        assert_eq!(pushed_ids(&mut rx), vec!["r1"], "and is sent again");
+        tx2.send(Event::RemotePushed { id: "r1".into() }).unwrap();
+        store.poll();
+        assert_eq!(store.pending_count(), 0);
+        drop(tx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_round_played_offline_survives_a_restart_and_uploads_once_when_back_online() {
+        let dir = test_dir("sb-game-offline");
+        let rt = runtime();
+        let (mut store, mut rx, tx) = supabase_store(&dir, &rt);
+        let mut round = game("round-1");
+        round.plan_item_id = Some("item".into());
+        store.add_game(round.clone());
+        pushed_ids(&mut rx);
+        // The connection fails: the round must stay queued, not be dropped.
+        tx.send(Event::RemotePushFailed {
+            id: "round-1".into(),
+            message: "offline - will retry".into(),
+            retryable: true,
+        })
+        .unwrap();
+        store.poll();
+        assert_eq!(store.game_upload(&round), GameUpload::Waiting);
+        // The app is closed and reopened while still offline.
+        drop(store);
+        let (mut store, mut rx, tx2) = supabase_store(&dir, &rt);
+        assert_eq!(store.games.len(), 1, "the round itself is on disk");
+        assert_eq!(store.game_upload(&round), GameUpload::Waiting);
+        store.flush_pending();
+        assert_eq!(pushed_ids(&mut rx), vec!["round-1"], "sent again");
+        store.flush_pending();
+        assert!(pushed_ids(&mut rx).is_empty(), "not sent twice at once");
+        // The server pulls in while the round is still waiting: it is kept.
+        tx2.send(Event::RemoteGames(Vec::new())).unwrap();
+        store.poll();
+        assert_eq!(store.games.len(), 1, "a pull never drops a waiting round");
+        tx2.send(Event::RemotePushed {
+            id: "round-1".into(),
+        })
+        .unwrap();
+        store.poll();
+        assert_eq!(store.game_upload(&round), GameUpload::Uploaded);
+        assert_eq!(store.pending_count(), 0);
+        drop(tx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_upload_that_failed_offline_is_retried_but_a_refusal_is_not() {
+        let dir = test_dir("sb-retry");
+        let rt = runtime();
+        let (mut store, mut rx, tx) = supabase_store(&dir, &rt);
+        store.add_record(record("r1", 2, None));
+        store.add_record(record("r2", 3, None));
+        pushed_ids(&mut rx);
+        tx.send(Event::RemotePushFailed {
+            id: "r1".into(),
+            message: "offline - will retry".into(),
+            retryable: true,
+        })
+        .unwrap();
+        tx.send(Event::RemotePushFailed {
+            id: "r2".into(),
+            message: "not allowed".into(),
+            retryable: false,
+        })
+        .unwrap();
+        store.poll();
+        store.flush_pending();
+        assert_eq!(
+            pushed_ids(&mut rx),
+            vec!["r1"],
+            "only the offline one retries"
+        );
+        assert_eq!(
+            store.pending_count(),
+            2,
+            "the refused record is kept, not dropped"
+        );
+        assert_eq!(store.status().last_error.as_deref(), Some("not allowed"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pull_replaces_local_copies_but_keeps_what_is_still_waiting_to_upload() {
+        let dir = test_dir("sb-merge");
+        let rt = runtime();
+        let (mut store, mut rx, tx) = supabase_store(&dir, &rt);
+        store.records.push(record("old", 1, None));
+        store.add_record(record("waiting", 2, None));
+        pushed_ids(&mut rx);
+        tx.send(Event::RemotePulled {
+            patients: vec![patient("p1", "Siti")],
+            records: vec![record("from-server", 4, Some(Utc::now()))],
+        })
+        .unwrap();
+        store.poll();
+        let mut ids: Vec<_> = store.records.iter().map(|r| r.id.as_str()).collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            vec!["from-server", "waiting"],
+            "stale local copy dropped"
+        );
+        assert_eq!(store.patients.len(), 1);
+        assert!(store.status().last_error.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_local_only_store_never_queues_supabase_uploads() {
+        let dir = test_dir("sb-local");
+        let rt = runtime();
+        let mut store = open(&dir, &rt);
+        store.add_record(record("r1", 2, None));
+        assert!(store.outbox.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_round_played_against_a_plan_item_is_queued_for_upload() {
+        let dir = test_dir("sb-games");
+        let rt = runtime();
+        let (mut store, mut rx, _tx) = supabase_store(&dir, &rt);
+        store.add_game(game("local-only"));
+        assert!(pushed_ids(&mut rx).is_empty(), "no plan item, stays local");
+        assert_eq!(store.games.len(), 1);
+        let mut planned = game("planned");
+        planned.plan_item_id = Some("30000000-0000-0000-0000-0000000000a1".into());
+        store.add_game(planned);
+        assert_eq!(pushed_ids(&mut rx), vec!["planned"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pulled_sessions_replace_synced_ones_but_keep_local_and_waiting_rounds() {
+        let dir = test_dir("sb-games-merge");
+        let rt = runtime();
+        let (mut store, mut rx, tx) = supabase_store(&dir, &rt);
+        store.add_game(game("local-only"));
+        let mut waiting = game("waiting");
+        waiting.plan_item_id = Some("30000000-0000-0000-0000-0000000000a1".into());
+        store.add_game(waiting);
+        let mut synced = game("old-synced");
+        synced.plan_item_id = Some("30000000-0000-0000-0000-0000000000a1".into());
+        store.games.push(synced);
+        pushed_ids(&mut rx);
+        tx.send(Event::RemoteGames(vec![game("from-server")]))
+            .unwrap();
+        store.poll();
+        let mut ids: Vec<_> = store.games.iter().map(|g| g.id.as_str()).collect();
+        ids.sort();
+        assert_eq!(ids, vec!["from-server", "local-only", "waiting"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

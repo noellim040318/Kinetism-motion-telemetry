@@ -1,14 +1,22 @@
 //! Shared widgets and drawings.
 
+pub mod caregiver;
 pub mod figures;
 pub mod game_view;
 pub mod hub;
 pub mod lab3d;
 pub mod limb3d;
+pub mod login;
 pub mod measure;
+pub mod messages;
 pub mod patients;
+pub mod physio;
 pub mod progress;
 pub mod records;
+pub mod results;
+pub mod summary;
+pub mod testflow;
+pub mod welcome;
 
 use crate::theme;
 use eframe::egui::{

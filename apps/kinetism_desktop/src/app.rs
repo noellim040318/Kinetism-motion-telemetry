@@ -1,5 +1,6 @@
 //! Application shell: state, navigation, top/status bars, simulator and demo mode.
 
+use crate::auth::{Auth, Phase, SignedIn};
 use crate::clinical::{Anthropometrics, Movement, Muscle, Side};
 use crate::game::fx::Fx;
 use crate::game::{Game, GameEvent, Mode, Stage};
@@ -19,6 +20,13 @@ use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
+    Profile,
+    Welcome,
+    Approval,
+    Results,
+    Caregiver,
+    Summary,
+    Messages,
     Patients,
     Hub,
     Measure,
@@ -36,10 +44,14 @@ pub struct PatientsState {
     pub code: String,
     pub side: Side,
     pub error: Option<String>,
+    /// A patient was just created online: open it once it appears in the list.
+    pub open_code: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MeasureStage {
+    /// Patient sensor setup (before the arm form).
+    Sensors,
     Setup,
     Calibrate,
     Live,
@@ -53,6 +65,7 @@ pub struct MeasureState {
     pub length: String,
     pub error: Option<String>,
     pub last_record: Option<String>,
+    pub test: crate::ui::testflow::TestState,
 }
 
 impl MeasureState {
@@ -81,11 +94,21 @@ pub struct PlayState {
     pub result: Option<GameSession>,
     pub unlocked: Option<GameLevel>,
     pub paused: bool,
+    /// The approved plan item the current round is played against.
+    pub plan_item: Option<crate::supabase::plans::PlanItem>,
     pub bombs: bool,
     /// Levels 1-2 use the 3D arm and fruit (the 2D game stays available).
     pub view3d: bool,
     /// Simulated 3D round waiting for the forearm neutral and the "Go".
     pub pending_scenario: Option<(crate::scenarios::Scenario, crate::pnf3d::PnfConfig)>,
+    /// Physiotherapist setting: also assess forearm rotation in 3D rounds.
+    pub assess_rotation: bool,
+    /// The rotation target for that assessment (the physiotherapist's, per patient).
+    pub rotation_rule: crate::pnf3d::RotationRule,
+    /// Simulator practice in a reach round: the pose it is moving toward (for
+    /// the target index of the level) and the pose it is in now.
+    pub reach_goal: Option<(GameLevel, usize, crate::armpose::JointPose)>,
+    pub reach_pose: crate::armpose::JointPose,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,6 +167,11 @@ pub struct KinetismApp {
     pub toast: Option<Toast>,
     pub demo: Option<Demo>,
     pub project: Option<String>,
+    pub auth: Auth,
+    pub profile: crate::ui::physio::ProfileState,
+    pub inbox: crate::ui::messages::InboxState,
+    /// A signed-in patient was taken to their own home screen.
+    routed: bool,
     /// Wi-Fi board seen last; another one means a new calibration.
     wifi_sender: Option<IpAddr>,
     local_ip: LocalIpCache,
@@ -167,8 +195,11 @@ impl KinetismApp {
             clock: 0.0,
             cal_timer: 0.0,
         });
-        // Demo data is synthetic: never sync it to the shared Firestore project.
-        let project = if demo.is_some() || env("KINETISM_OFFLINE").is_some() {
+        // Demo data is synthetic: never sync it to any shared project.
+        let local_only = demo.is_some() || env("KINETISM_OFFLINE").is_some();
+        let auth = Auth::new(local_only);
+        // Firestore is only the legacy fallback when Supabase is not configured.
+        let project = if local_only || !matches!(auth.phase, Phase::LocalOnly) {
             None
         } else {
             Some(
@@ -195,6 +226,7 @@ impl KinetismApp {
         let sensor = SensorHub::new(runtime.handle(), cc.egui_ctx.clone(), udp_port);
         let voice = Voice::new(store.settings.voice && demo.is_none());
         let mut app = Self::assemble(runtime, store, sensor, voice, demo, project);
+        app.auth = auth;
         let start_source = if app.demo.is_some() || env("KINETISM_SIM").is_some() {
             Some(Source::Simulator)
         } else {
@@ -239,6 +271,7 @@ impl KinetismApp {
                 length: String::new(),
                 error: None,
                 last_record: None,
+                test: Default::default(),
             },
             play: PlayState {
                 level: GameLevel::AppleTrace,
@@ -247,9 +280,16 @@ impl KinetismApp {
                 result: None,
                 unlocked: None,
                 paused: false,
+                plan_item: None,
                 bombs: true,
                 view3d: true,
                 pending_scenario: None,
+                assess_rotation: false,
+                rotation_rule: crate::pnf3d::RotationRule::placeholder(
+                    crate::forearm::RotationDirection::Supination,
+                ),
+                reach_goal: None,
+                reach_pose: crate::armpose::JointPose::REST,
             },
             progress: ProgressState {
                 audience: Audience::Physio,
@@ -264,11 +304,59 @@ impl KinetismApp {
             toast: None,
             demo,
             project,
+            auth: Auth::new(true),
+            profile: Default::default(),
+            inbox: Default::default(),
+            routed: false,
             store,
             sensor,
             wifi_sender: None,
             local_ip: LocalIpCache::default(),
         }
+    }
+
+    /// A patient account opens its own record and home screen. The database
+    /// only returns that one patient, so there is nothing else to pick.
+    fn route_patient(&mut self) {
+        if self.routed || self.auth.role() != Some(crate::auth::Role::Patient) {
+            return;
+        }
+        if let Some(id) = self.store.patients.first().map(|p| p.id.clone()) {
+            self.select_patient(&id, false);
+            self.screen = Screen::Welcome;
+            self.routed = true;
+        }
+    }
+
+    pub(crate) fn is_patient_account(&self) -> bool {
+        self.auth.role() == Some(crate::auth::Role::Patient)
+    }
+
+    pub(crate) fn runtime_handle(&self) -> tokio::runtime::Handle {
+        self._runtime.handle().clone()
+    }
+
+    /// Swap in the signed-in user's own cache and start syncing with Supabase.
+    /// Every account has its own cache file, so nobody sees another user's data.
+    fn on_signed_in(&mut self, signed_in: SignedIn) {
+        self.store.save_cache();
+        let file = format!(
+            "desktop-cache-supabase-{}.json",
+            signed_in
+                .identity
+                .user
+                .id
+                .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_")
+        );
+        self.store = DataStore::open_supabase(
+            &self.runtime_handle(),
+            self.store.context(),
+            signed_in.client,
+            crate::store::data_dir().join(file),
+        );
+        self.project = Some("Supabase".into());
+        self.routed = false;
+        self.screen = Screen::Patients;
     }
 
     pub fn current_patient(&self) -> Option<Patient> {
@@ -296,7 +384,11 @@ impl KinetismApp {
         }
         self.store.save_cache();
         if navigate {
-            self.screen = Screen::Hub;
+            self.screen = if self.auth.role() == Some(crate::auth::Role::Physiotherapist) {
+                Screen::Profile
+            } else {
+                Screen::Hub
+            };
         }
     }
 
@@ -423,11 +515,46 @@ impl KinetismApp {
                     self.store.settings.voice = self.voice.enabled;
                     self.store.save_cache();
                 }
-                self.sync_chip(ui);
-                ui.separator();
-                self.sensor_controls(ui);
+                if let Some(identity) = self.auth.identity().cloned() {
+                    if ui
+                        .button("Sign out")
+                        .on_hover_text(format!(
+                            "{} ({})",
+                            identity.user.email.as_deref().unwrap_or("signed in"),
+                            identity.role.label()
+                        ))
+                        .clicked()
+                    {
+                        self.sign_out();
+                    }
+                    ui::chip(ui, identity.role.label(), theme::ACCENT);
+                }
             });
         });
+        // Sensor and sync status get their own row, wrapping if the window is
+        // narrow. Sharing one row with the account controls made the two
+        // clusters overlap.
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            self.sensor_controls(ui);
+            ui.separator();
+            self.sync_chip(ui);
+        });
+    }
+
+    fn sign_out(&mut self) {
+        self.store.save_cache();
+        let handle = self.runtime_handle();
+        self.auth.sign_out(&handle);
+        // Nothing of the previous account stays on screen or in memory.
+        self.store = DataStore::open(
+            &handle,
+            self.store.context(),
+            None,
+            crate::store::data_dir().join(cache_file_name(None)),
+        );
+        self.project = None;
+        self.screen = Screen::Patients;
     }
 
     fn sync_chip(&mut self, ui: &mut egui::Ui) {
@@ -436,7 +563,7 @@ impl KinetismApp {
         let (text, color) = if !status.enabled {
             ("Local only".to_string(), theme::MUTED)
         } else if let Some(err) = &status.last_error {
-            let short: String = err.chars().take(60).collect();
+            let short: String = err.chars().take(40).collect();
             (format!("⚠ Sync: {short}"), theme::WARN)
         } else if status.loading {
             ("⟳ Syncing…".to_string(), theme::MUTED)
@@ -456,6 +583,13 @@ impl KinetismApp {
         };
         let r = ui::chip(ui, &text, color);
         let tip = match &self.project {
+            Some(p) if p == "Supabase" => format!(
+                "Supabase: patients, assessments and measurements for your account. {pending} upload(s) waiting.{}",
+                status
+                    .last_error
+                    .map(|e| format!("\nLast error: {e}"))
+                    .unwrap_or_default()
+            ),
             Some(p) => format!(
                 "Firestore project {p}: Patients, MeasurementRecords and GameSessions are shared with the phone app. {pending} write(s) waiting.{}",
                 status
@@ -650,7 +784,25 @@ impl KinetismApp {
             return;
         }
         self.screen = match self.screen {
+            Screen::Welcome => Screen::Welcome,
+            Screen::Results => Screen::Measure,
+            Screen::Caregiver => Screen::Approval,
+            Screen::Summary | Screen::Messages => Screen::Welcome,
+            Screen::Profile => Screen::Patients,
+            Screen::Hub if self.auth.role() == Some(crate::auth::Role::Physiotherapist) => {
+                Screen::Profile
+            }
+            Screen::Patients | Screen::Hub | Screen::Approval if self.is_patient_account() => {
+                Screen::Welcome
+            }
             Screen::Patients | Screen::Hub => Screen::Patients,
+            Screen::Measure if self.measure.stage == MeasureStage::Sensors => {
+                if self.is_patient_account() {
+                    Screen::Welcome
+                } else {
+                    Screen::Hub
+                }
+            }
             Screen::Measure if self.measure.stage == MeasureStage::Live => {
                 self.measure.stage = MeasureStage::Setup;
                 Screen::Measure
@@ -752,10 +904,19 @@ impl KinetismApp {
             self.play.pending_scenario = None;
         }
         let elevation = self.tracker.pose.map_or(0.0, |p| p.elevation_deg);
+        // The estimated forearm rotation travels with the frame only when this
+        // round assesses it; otherwise rotation is shown but never scored.
+        let assess = matches!(
+            self.play.game.as_ref().map(|g| &g.mode),
+            Some(Mode::Pnf3d(r)) if r.config.rotation.is_some()
+        );
+        let rotation = assess
+            .then(|| self.tracker.reliable_rotation_deg())
+            .flatten();
         let frame = following
             .then(|| self.tracker.skeleton())
             .flatten()
-            .and_then(|sk| crate::pnf3d::Frame::from_skeleton(&sk, None));
+            .and_then(|sk| crate::pnf3d::Frame::from_skeleton(&sk, rotation));
         self.lab.push_trail(frame.map(|f| f.blade_tip));
         let Some(game) = self.play.game.as_mut() else {
             return;
@@ -774,10 +935,86 @@ impl KinetismApp {
         self.handle_game_events(&events);
     }
 
+    /// A reach round (tabletop sliding, supine lift): the shoulder-to-wrist
+    /// direction of the tracked arm is compared with the target direction.
+    fn update_game_reach(&mut self, dt: f64, resumed: bool, practice: bool, following: bool) {
+        let side = self.side();
+        let playing = self
+            .play
+            .game
+            .as_ref()
+            .is_some_and(|g| g.stage == Stage::Playing);
+        // The simulator moves its arm to the current target (practice only).
+        if self.simulated() && self.demo.is_none() {
+            let level = self.play.level;
+            let current = self.play.game.as_ref().and_then(|g| match &g.mode {
+                Mode::Reach(r) if playing => r.current().map(|t| (r.index, *t)),
+                Mode::Apple3d(a) if playing && a.pause <= 0.0 => {
+                    let goal = a.tracer.goal();
+                    let index = if a.tracer.started { a.tracer.next } else { 0 };
+                    let target = crate::game::reach::Target {
+                        dir: goal.normalized().unwrap_or(crate::math::Vec3::DOWN),
+                        pos: Some(goal),
+                        label: "",
+                    };
+                    Some((index, target))
+                }
+                _ => None,
+            });
+            let goal = match current {
+                Some((index, target)) => match self.play.reach_goal {
+                    Some((l, i, pose)) if l == level && i == index => pose,
+                    _ => {
+                        let before = self.play.reach_goal.map(|(_, _, p)| p);
+                        let pose = crate::game::reach::solve_pose_near(side, &target, before);
+                        self.play.reach_goal = Some((level, index, pose));
+                        pose
+                    }
+                },
+                None => crate::armpose::JointPose::REST,
+            };
+            let step = 70.0 * dt;
+            let pose = &mut self.play.reach_pose;
+            pose.elevation_deg += (goal.elevation_deg - pose.elevation_deg).clamp(-step, step);
+            pose.plane_deg += (goal.plane_deg - pose.plane_deg).clamp(-step, step);
+            pose.elbow_deg += (goal.elbow_deg - pose.elbow_deg).clamp(-step, step);
+            self.sim.input = SimInput::Sliders;
+            self.sim.arm.apply_state(&pose.state(side));
+        }
+        let elevation = self.tracker.pose.map_or(0.0, |p| p.elevation_deg);
+        let hand = following
+            .then(|| self.tracker.skeleton())
+            .flatten()
+            .and_then(|sk| crate::game::reach::Hand::from_wrist(sk.wrist));
+        let Some(game) = self.play.game.as_mut() else {
+            return;
+        };
+        game.practice |= practice;
+        if game.stage == Stage::Finished {
+            return;
+        }
+        if hand.is_none() || resumed {
+            game.interrupt();
+        }
+        let events = if matches!(game.mode, Mode::Apple3d(_)) {
+            game.update_apple_3d(hand, elevation, dt)
+        } else {
+            game.update_reach(hand, elevation, dt)
+        };
+        self.handle_game_events(&events);
+    }
+
     fn update_game(&mut self, dt: f64, resumed: bool) {
         self.play.fx.update(dt);
         let practice = self.practice_only();
         let following = !self.play.paused && self.tracker.has_fresh_data();
+        if matches!(
+            self.play.game.as_ref().map(|g| &g.mode),
+            Some(Mode::Reach(_) | Mode::Apple3d(_))
+        ) {
+            self.update_game_reach(dt, resumed, practice, following);
+            return;
+        }
         if matches!(
             self.play.game.as_ref().map(|g| &g.mode),
             Some(Mode::Pnf3d(_))
@@ -818,7 +1055,11 @@ impl KinetismApp {
 
     /// One frame's data work: sync, sensor frames, tracking and the game.
     pub(crate) fn advance(&mut self, dt: f64) {
+        if let Some(signed_in) = self.auth.poll() {
+            self.on_signed_in(signed_in);
+        }
         self.store.poll();
+        self.route_patient();
         if self.simulated() {
             crate::demo::autopilot(self, dt);
             self.sim.tick(&self.sensor, dt);
@@ -837,6 +1078,17 @@ impl eframe::App for KinetismApp {
         let ctx = ui.ctx().clone();
         let dt = f64::from(ctx.input(|i| i.stable_dt).clamp(0.0, 0.1));
         self.advance(dt);
+
+        if self.auth.needs_login() {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::BG)
+                        .inner_margin(Margin::same(20)),
+                )
+                .show(ui, |ui| self.login_screen(ui));
+            return;
+        }
 
         egui::Panel::top("top")
             .frame(
@@ -859,6 +1111,14 @@ impl eframe::App for KinetismApp {
                     .inner_margin(Margin::same(20)),
             )
             .show(ui, |ui| match self.screen {
+                Screen::Profile => self.profile_screen(ui),
+                Screen::Welcome => self.welcome_screen(ui),
+                Screen::Approval => self.approval_screen(ui),
+                Screen::Results => self.results_screen(ui),
+                Screen::Caregiver => self.caregiver_screen(ui),
+                Screen::Summary => self.summary_screen(ui),
+                Screen::Messages => self.messages_screen(ui),
+                Screen::Patients if self.is_patient_account() => self.welcome_screen(ui),
                 Screen::Patients => self.patients_screen(ui),
                 Screen::Hub => self.hub_screen(ui),
                 Screen::Measure => self.measure_screen(ui),
@@ -1017,7 +1277,9 @@ pub(crate) mod tests {
     fn pnf_path(app: &KinetismApp) -> crate::game::pnf::Diagonal {
         match &round(app).mode {
             Mode::Pnf(r) => r.path,
-            Mode::Apple(_) | Mode::Pnf3d(_) => unreachable!("a 2D PNF level"),
+            Mode::Apple(_) | Mode::Pnf3d(_) | Mode::Reach(_) | Mode::Apple3d(_) => {
+                unreachable!("a 2D PNF level")
+            }
         }
     }
 
@@ -1368,6 +1630,201 @@ pub(crate) mod tests {
         }
     }
 
+    /// Plays one whole simulated 3D round through the real frame loop.
+    fn play_simulated_3d_round(app: &mut KinetismApp, level: GameLevel) {
+        app.start_game(level);
+        let reps = match &round(app).mode {
+            Mode::Pnf3d(r) => r.config.reps,
+            _ => panic!("a 3D round"),
+        };
+        for _ in 0..(f64::from(reps) * 8.0 / 0.05) as usize + 600 {
+            app.advance(0.05);
+            if app.play.result.is_some() {
+                break;
+            }
+        }
+        assert!(app.play.result.is_some(), "the round finished");
+    }
+
+    #[test]
+    fn a_simulated_reach_round_runs_to_the_end_as_practice_and_saves_nothing() {
+        for level in GameLevel::REACH.into_iter().chain(GameLevel::ACTIVE) {
+            let dir = test_dir("game-reach");
+            let mut app = test_app(&dir);
+            app.store.upsert_patient(patient("p1"));
+            app.select_patient("p1", false);
+            calibrate_simulator(&mut app);
+            app.start_game(level);
+            assert!(matches!(round(&app).mode, Mode::Reach(_)));
+            for _ in 0..12_000 {
+                app.advance(0.05);
+                if app.play.result.is_some() {
+                    break;
+                }
+            }
+            let result = app.play.result.clone().expect("the round finished");
+            assert_eq!(result.level, level);
+            assert!(
+                result.score_percent > 80.0,
+                "{level:?} {}",
+                result.score_percent
+            );
+            assert!(
+                app.store.games.is_empty(),
+                "simulator rounds are never saved"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_simulated_3d_apple_round_traces_all_three_apples_and_saves_nothing() {
+        for side in [Side::Right, Side::Left] {
+            let dir = test_dir("game-apple3d");
+            let mut app = test_app(&dir);
+            let mut p = patient("p1");
+            p.affected_side = Some(side);
+            app.store.upsert_patient(p);
+            app.select_patient("p1", false);
+            calibrate_simulator(&mut app);
+            app.play.view3d = true;
+            app.start_game(GameLevel::AppleTrace);
+            assert!(matches!(round(&app).mode, Mode::Apple3d(_)));
+            for _ in 0..20_000 {
+                app.advance(0.05);
+                if app.play.result.is_some() {
+                    break;
+                }
+            }
+            let result = app.play.result.clone().expect("the round finished");
+            assert_eq!(result.level, GameLevel::AppleTrace);
+            assert_eq!(result.reps, 3, "{side:?}: all three apples");
+            assert!(
+                result.score_percent > 80.0,
+                "{side:?} {}",
+                result.score_percent
+            );
+            assert!(
+                app.store.games.is_empty(),
+                "simulator rounds are never saved"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn the_real_game_assesses_forearm_rotation_only_when_the_physio_enables_it() {
+        use crate::forearm::RotationDirection;
+        use crate::pnf3d::{RotationOutcome, RotationRule};
+        let play = |assess: bool, expected: RotationDirection| {
+            let dir = test_dir("game-rotation");
+            let mut app = test_app(&dir);
+            app.play.view3d = true;
+            app.play.assess_rotation = assess;
+            app.play.rotation_rule = RotationRule::placeholder(expected);
+            app.store.upsert_patient(patient("p1"));
+            app.select_patient("p1", false);
+            calibrate_simulator(&mut app);
+            play_simulated_3d_round(&mut app, GameLevel::PnfD2);
+            let game = round(&app);
+            let Mode::Pnf3d(r) = &game.mode else {
+                unreachable!()
+            };
+            let outcomes: Vec<RotationOutcome> = r.results.iter().map(|x| x.rotation).collect();
+            let out = (
+                game.final_score(),
+                r.rotation_rate(),
+                outcomes,
+                app.lab.last_rep.clone(),
+                r.config.rotation,
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+            out
+        };
+        let (off_score, off_rate, off_outcomes, off_last, off_rule) =
+            play(false, RotationDirection::Supination);
+        assert_eq!(off_rate, None);
+        assert!(off_rule.is_none());
+        assert!(off_outcomes.iter().all(|o| *o == RotationOutcome::Disabled));
+        let last = off_last.expect("a last repetition");
+        assert!(
+            last.report(off_rule.as_ref()).rotation.is_none(),
+            "no rotation verdict when not assessed"
+        );
+        assert!(
+            off_score > 90.0,
+            "the game plays normally without rotation: {off_score}"
+        );
+
+        // The simulated D2 flexion supinates: the expected direction is reached...
+        let (score, rate, outcomes, last, rule) = play(true, RotationDirection::Supination);
+        assert_eq!(rate, Some(1.0), "{outcomes:?}");
+        assert_eq!(
+            score, off_score,
+            "assessing rotation does not change the score"
+        );
+        let report = last.expect("a last repetition").report(rule.as_ref());
+        assert!(report.spatial_ok);
+        assert!(report.rotation.expect("assessed").1.starts_with("Reached"));
+
+        // ...and the opposite expectation is not, with the same spatial result.
+        let (score, rate, _, last, rule) = play(true, RotationDirection::Pronation);
+        assert_eq!(rate, Some(0.0));
+        assert_eq!(score, off_score);
+        let report = last.expect("a last repetition").report(rule.as_ref());
+        assert!(
+            report.spatial_ok,
+            "path and fruit are judged apart from the forearm"
+        );
+        assert!(
+            report
+                .rotation
+                .expect("assessed")
+                .1
+                .starts_with("Not reached")
+        );
+    }
+
+    #[test]
+    fn the_palm_and_the_forearm_angle_turn_during_the_real_game() {
+        let dir = test_dir("game-palm");
+        let mut app = test_app(&dir);
+        app.play.view3d = true;
+        app.store.upsert_patient(patient("p1"));
+        app.select_patient("p1", false);
+        calibrate_simulator(&mut app);
+        app.start_game(GameLevel::PnfD2);
+        let mut palms = Vec::new();
+        let mut angles = Vec::new();
+        for _ in 0..700 {
+            app.advance(0.05);
+            if app.sim.truth().is_some()
+                && let (Some(sk), Some(a)) =
+                    (app.tracker.skeleton(), app.tracker.reliable_rotation_deg())
+            {
+                palms.push(sk.palm_normal);
+                angles.push(a);
+            }
+        }
+        assert!(palms.len() > 300, "{}", palms.len());
+        let widest = palms
+            .iter()
+            .flat_map(|a| palms.iter().map(move |b| a.angle_to(*b).to_degrees()))
+            .fold(0.0, f64::max);
+        assert!(
+            widest > 60.0,
+            "the palm turned {widest} deg during the round"
+        );
+        let (lo, hi) = angles
+            .iter()
+            .fold((f64::MAX, f64::MIN), |(l, h), v| (l.min(*v), h.max(*v)));
+        assert!(
+            hi - lo > 40.0,
+            "the displayed forearm angle moved {lo}..{hi}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_3d_game_scores_nothing_while_sensor_data_is_missing() {
         let dir = test_dir("game-3d-gap");
@@ -1404,10 +1861,15 @@ pub(crate) mod tests {
         app.play.view3d = true;
         app.start_game(GameLevel::AppleTrace);
         assert!(
-            matches!(&round(&app).mode, Mode::Apple(_)),
-            "Level 0 is a 2D trace (with the 3D arm inset)"
+            matches!(&round(&app).mode, Mode::Apple3d(_)),
+            "Level 0 is a 3D trace in the 3D view"
         );
         app.play.view3d = false;
+        app.start_game(GameLevel::AppleTrace);
+        assert!(
+            matches!(&round(&app).mode, Mode::Apple(_)),
+            "the 2D apple stays available to the physiotherapist"
+        );
         app.start_game(GameLevel::PnfD1);
         assert!(
             matches!(&round(&app).mode, Mode::Pnf(_)),
@@ -1416,6 +1878,34 @@ pub(crate) mod tests {
         app.play.view3d = true;
         app.start_game(GameLevel::PnfD1);
         assert!(matches!(&round(&app).mode, Mode::Pnf3d(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_summary_lists_todays_saved_rounds_with_their_upload_state() {
+        let dir = test_dir("summary");
+        let mut app = test_app(&dir);
+        app.store.upsert_patient(patient("p1"));
+        app.select_patient("p1", false);
+        let p = app.current_patient().unwrap();
+        let mut local = Game::new(GameLevel::AppleTrace, Side::Right, None, 5, false, 1)
+            .to_session(&p, chrono::Utc::now());
+        local.id = "local".into();
+        let mut planned = local.clone();
+        planned.id = "planned".into();
+        planned.plan_item_id = Some("item".into());
+        app.store.add_game(local.clone());
+        app.store.add_game(planned.clone());
+        use crate::store::GameUpload;
+        assert_eq!(app.store.game_upload(&local), GameUpload::DeviceOnly);
+        assert_eq!(
+            app.store.game_upload(&planned),
+            GameUpload::DeviceOnly,
+            "no online account: never claimed as uploaded"
+        );
+        let games = app.store.games_for("p1");
+        let today = chrono::Local::now().date_naive();
+        assert_eq!(crate::ui::summary::rounds_on(&games, today).len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1536,6 +2026,236 @@ pub(crate) mod tests {
             app.tracker.is_calibrated() && app.toast.is_none(),
             "the first board after reconnecting is not a change"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sign_in_as(app: &mut KinetismApp, role: crate::auth::Role) {
+        app.auth.phase = crate::auth::Phase::SignedIn(crate::auth::Identity {
+            user: crate::supabase::client::UserInfo {
+                id: "u1".into(),
+                email: Some("x@example.test".into()),
+            },
+            role,
+            full_name: String::new(),
+        });
+    }
+
+    #[test]
+    fn a_patient_account_opens_its_own_record_on_the_welcome_screen() {
+        let dir = test_dir("route-patient");
+        let mut app = test_app(&dir);
+        app.store.upsert_patient(patient("p1"));
+        sign_in_as(&mut app, crate::auth::Role::Patient);
+        app.advance(0.0);
+        assert_eq!(app.screen, Screen::Welcome);
+        assert_eq!(app.current_patient().map(|p| p.id), Some("p1".into()));
+        // Back never leads to a patient list for a patient account.
+        app.screen = Screen::Hub;
+        app.back();
+        assert_eq!(app.screen, Screen::Welcome);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_patient_walks_shoulder_then_elbow_then_results_and_back_leaves_sensor_setup() {
+        let dir = test_dir("test-flow");
+        let mut app = test_app(&dir);
+        app.store.upsert_patient(patient("p1"));
+        sign_in_as(&mut app, crate::auth::Role::Patient);
+        app.advance(0.0);
+        app.measure.stage = MeasureStage::Sensors;
+        app.screen = Screen::Measure;
+        app.back();
+        assert_eq!(app.screen, Screen::Welcome);
+        app.measure.stage = MeasureStage::Live;
+        app.measure.movement = Movement::ShoulderAbduction;
+        app.screen = Screen::Measure;
+        app.advance_test();
+        assert_eq!(app.measure.movement, Movement::ElbowFlexion);
+        assert_eq!(app.screen, Screen::Measure);
+        app.advance_test();
+        assert_eq!(app.screen, Screen::Results);
+        assert_eq!(app.measure.movement, Movement::ShoulderAbduction);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_physiotherapist_account_is_not_sent_to_a_patient_home() {
+        let dir = test_dir("route-physio");
+        let mut app = test_app(&dir);
+        app.store.upsert_patient(patient("p1"));
+        sign_in_as(&mut app, crate::auth::Role::Physiotherapist);
+        app.advance(0.0);
+        assert_eq!(app.screen, Screen::Patients);
+        assert!(app.current_patient().is_none());
+        // Opening a patient goes to the profile; back from the hub returns there.
+        app.select_patient("p1", true);
+        assert_eq!(app.screen, Screen::Profile);
+        app.screen = Screen::Hub;
+        app.back();
+        assert_eq!(app.screen, Screen::Profile);
+        app.back();
+        assert_eq!(app.screen, Screen::Patients);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn plan_with(
+        patient_id: &str,
+        status: crate::supabase::plans::PlanStatus,
+    ) -> crate::supabase::plans::Plan {
+        use crate::supabase::plans::{Plan, PlanItem};
+        Plan {
+            id: "plan".into(),
+            patient_id: patient_id.into(),
+            version: 1,
+            status,
+            rationale: String::new(),
+            decision_notes: String::new(),
+            decided_at: None,
+            valid_until: None,
+            created_at: None,
+            items: vec![PlanItem {
+                id: "item-d1".into(),
+                exercise_key: "pnf_d1".into(),
+                exercise_level: 1,
+                assistance_mode: "passive".into(),
+                reps: Some(8),
+                caregiver_required: true,
+                caregiver_instructions: String::new(),
+                resistance_note: String::new(),
+            }],
+        }
+    }
+
+    #[test]
+    fn a_round_played_against_a_plan_item_uses_its_prescribed_reps() {
+        use crate::supabase::plans::PlanStatus;
+        let dir = test_dir("plan-reps");
+        let mut app = test_app(&dir);
+        app.store.upsert_patient(patient("p1"));
+        sign_in_as(&mut app, crate::auth::Role::Patient);
+        app.advance(0.0);
+        let mut plan = plan_with("p1", PlanStatus::Approved);
+        plan.items[0].reps = Some(3);
+        app.store.plans = vec![plan.clone()];
+        app.store.settings.reps_per_round = 8;
+        app.start_game(GameLevel::PnfD1);
+        let Mode::Pnf3d(r) = &round(&app).mode else {
+            panic!("3D round")
+        };
+        assert_eq!(r.config.reps, 3, "the plan says 3, not the default 8");
+        app.play.game = None;
+        plan.items[0].exercise_key = "tabletop_slide".into();
+        plan.items[0].reps = Some(2);
+        app.store.plans = vec![plan];
+        app.start_game(GameLevel::Tabletop);
+        let Mode::Reach(r) = &round(&app).mode else {
+            panic!("reach round")
+        };
+        assert_eq!(r.reps, 2);
+        // A physiotherapist's own round has no plan item: the default applies.
+        app.play.game = None;
+        app.play.plan_item = None;
+        assert_eq!(app.round_reps(8), 8);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_resistance_round_needs_the_physiotherapist_confirmed_present_each_time() {
+        use crate::supabase::plans::PlanStatus;
+        let dir = test_dir("resistance");
+        let mut app = test_app(&dir);
+        app.store.upsert_patient(patient("p1"));
+        sign_in_as(&mut app, crate::auth::Role::Patient);
+        app.advance(0.0);
+        let mut plan = plan_with("p1", PlanStatus::Approved);
+        plan.items[0].exercise_key = "antigravity_raise".into();
+        plan.items[0].exercise_level = 3;
+        plan.items[0].assistance_mode = "supervised_resistance".into();
+        plan.items[0].resistance_note = "Light manual resistance by the therapist".into();
+        app.store.plans = vec![plan];
+        app.start_game(GameLevel::AntiGravity);
+        assert!(app.play.game.is_none(), "refused until confirmed");
+        app.measure.test.supervisor_present = true;
+        app.start_game(GameLevel::AntiGravity);
+        assert!(app.play.game.is_some(), "starts once confirmed");
+        assert_eq!(
+            app.play
+                .plan_item
+                .as_ref()
+                .map(|i| i.assistance_mode.as_str()),
+            Some("supervised_resistance")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_patient_account_can_only_start_exercises_from_an_approved_plan() {
+        use crate::supabase::plans::PlanStatus;
+        let dir = test_dir("gate-games");
+        let mut app = test_app(&dir);
+        app.store.upsert_patient(patient("p1"));
+        sign_in_as(&mut app, crate::auth::Role::Patient);
+        app.advance(0.0);
+        // No plan: refused.
+        app.start_game(GameLevel::PnfD1);
+        assert!(app.play.game.is_none());
+        // Pending plan: still refused.
+        app.store.plans = vec![plan_with("p1", PlanStatus::Pending)];
+        app.start_game(GameLevel::PnfD1);
+        assert!(app.play.game.is_none(), "pending is not playable");
+        // Approved plan: only the approved exercise starts.
+        app.store.plans = vec![plan_with("p1", PlanStatus::Approved)];
+        app.start_game(GameLevel::PnfD2);
+        assert!(app.play.game.is_none(), "pnf_d2 is not in the plan");
+        app.start_game(GameLevel::AppleTrace);
+        assert!(
+            app.play.game.is_none(),
+            "the 2D apple is not a plan exercise"
+        );
+        app.start_game(GameLevel::PnfD1);
+        assert!(app.play.game.is_some());
+        assert_eq!(
+            app.play.plan_item.as_ref().map(|i| i.id.as_str()),
+            Some("item-d1")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_patient_account_always_gets_the_3d_fruit_round_but_a_physio_may_choose_2d() {
+        use crate::supabase::plans::PlanStatus;
+        let dir = test_dir("fruit-3d");
+        let mut app = test_app(&dir);
+        app.store.upsert_patient(patient("p1"));
+        sign_in_as(&mut app, crate::auth::Role::Patient);
+        app.advance(0.0);
+        app.store.plans = vec![plan_with("p1", PlanStatus::Approved)];
+        app.play.view3d = false;
+        app.start_game(GameLevel::PnfD1);
+        assert!(matches!(round(&app).mode, Mode::Pnf3d(_)));
+        app.play.game = None;
+        // The physiotherapist keeps the 2D option.
+        let handle = app.runtime_handle();
+        app.auth.sign_out(&handle);
+        sign_in_as(&mut app, crate::auth::Role::Physiotherapist);
+        app.select_patient("p1", false);
+        app.play.view3d = false;
+        app.start_game(GameLevel::PnfD1);
+        assert!(matches!(round(&app).mode, Mode::Pnf(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_physiotherapist_session_carries_no_plan_item_and_stays_local() {
+        let dir = test_dir("gate-physio");
+        let mut app = test_app(&dir);
+        app.store.upsert_patient(patient("p1"));
+        sign_in_as(&mut app, crate::auth::Role::Physiotherapist);
+        app.select_patient("p1", false);
+        app.start_game(GameLevel::PnfD1);
+        assert!(app.play.game.is_some());
+        assert!(app.play.plan_item.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

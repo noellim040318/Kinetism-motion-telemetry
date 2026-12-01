@@ -534,7 +534,74 @@ pub struct RepResult {
     pub peak_rotation_deg: Option<f64>,
 }
 
+/// One repetition as two separate results.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RepReport {
+    /// Spatial performance: did the arm follow the path, hit the fruit and reach the target?
+    pub spatial_ok: bool,
+    pub spatial: String,
+    /// Rotation performance, `None` when forearm rotation is not assessed.
+    pub rotation: Option<(RotationOutcome, String)>,
+}
+
+impl RotationRule {
+    /// Wide placeholder limits for the physiotherapist to adjust per patient.
+    pub const fn placeholder(expected: RotationDirection) -> Self {
+        Self {
+            expected,
+            min_deg: 20.0,
+            max_deg: 120.0,
+        }
+    }
+}
+
 impl RepResult {
+    /// The spatial and the rotation result, worded separately. `rule` is the
+    /// round's rotation setting (`None`: rotation is not assessed).
+    pub fn report(&self, rule: Option<&RotationRule>) -> RepReport {
+        let spatial = format!(
+            "{} · fruit {}/{} · {:.0}% of the path within tolerance",
+            if self.reached_top {
+                "Target reached"
+            } else {
+                "Target not reached yet"
+            },
+            self.fruits_sliced,
+            self.fruits_total,
+            self.within_tolerance * 100.0
+        );
+        let rotation = rule
+            .filter(|_| self.rotation != RotationOutcome::Disabled)
+            .map(|rule| {
+                let toward = rule.expected.label().to_lowercase();
+                let goal = format!("goal {:.0}-{:.0}°", rule.min_deg, rule.max_deg);
+                let peak = self.peak_rotation_deg.unwrap_or(0.0);
+                let text = match self.rotation {
+                    RotationOutcome::Reached => {
+                        format!("Reached: {peak:.0}° toward {toward} ({goal})")
+                    }
+                    RotationOutcome::NotReached if peak <= 0.0 => {
+                        format!("Not reached: the forearm did not turn toward {toward} ({goal})")
+                    }
+                    RotationOutcome::NotReached => {
+                        format!("Not reached: {peak:.0}° toward {toward} ({goal})")
+                    }
+                    RotationOutcome::Exceeded => {
+                        format!("Past the set range: {peak:.0}° toward {toward} ({goal})")
+                    }
+                    RotationOutcome::Unavailable | RotationOutcome::Disabled => {
+                        "Unavailable: not enough reliable forearm data".to_string()
+                    }
+                };
+                (self.rotation, text)
+            });
+        RepReport {
+            spatial_ok: self.reached_top,
+            spatial,
+            rotation,
+        }
+    }
+
     /// Supportive, separate feedback for the movement and the rotation.
     pub fn feedback(&self) -> Vec<&'static str> {
         let mut lines = Vec::new();
@@ -892,6 +959,40 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn slicing_uses_the_depth_axis_not_a_flattened_screen_view() {
+        // Audit: a fruit that overlaps the blade on screen (same x and z) but
+        // sits well in front of it in depth must not be sliced.
+        let mut round = Round3d::new(cfg(PnfPattern::D1Flexion, Side::Right));
+        let path = round.trajectory;
+        let mut events = Vec::new();
+        // Let the rep begin (fruit spawn there), then push one fruit out in depth.
+        for _ in 0..8 {
+            events.extend(round.update(Some(frame_at(path.start, path.tangent(0.0), None)), 0.05));
+        }
+        let depth = round.fruits[0].radius * 3.0;
+        round.fruits[0].pos = round.fruits[0].pos + Vec3::Y.scale(depth);
+        for i in 1..=60 {
+            let t = i as f64 / 60.0;
+            events.extend(round.update(Some(frame_at(path.point(t), path.tangent(t), None)), 0.05));
+        }
+        for i in 1..=20 {
+            let p = path.point(1.0 - i as f64 / 20.0);
+            events.extend(round.update(Some(frame_at(p, -path.tangent(0.5), None)), 0.05));
+        }
+        let sliced: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, PnfEvent::Sliced { .. }))
+            .collect();
+        assert!(!sliced.is_empty(), "the fruit in line is still sliced");
+        let first = round.results.first().map(|r| r.fruits_sliced);
+        assert_eq!(
+            first,
+            Some(round.results[0].fruits_total - 1),
+            "only the fruit out of line in depth is missed"
+        );
     }
 
     #[test]
@@ -1437,6 +1538,66 @@ mod tests {
         rule(&mut round);
         let events = drive_rep(&mut round, |t| Some(-150.0 * t));
         assert_eq!(scored(&events)[0].rotation, RotationOutcome::Exceeded);
+    }
+
+    fn rep(reached: bool, rotation: RotationOutcome, peak: Option<f64>) -> RepResult {
+        RepResult {
+            reached_top: reached,
+            fruits_sliced: 3,
+            fruits_total: 4,
+            mean_deviation: 0.05,
+            within_tolerance: 0.92,
+            spatial_score: 0.8,
+            rotation,
+            peak_rotation_deg: peak,
+        }
+    }
+
+    #[test]
+    fn a_repetition_reports_spatial_and_rotation_performance_separately() {
+        let rule = RotationRule {
+            expected: RotationDirection::Supination,
+            min_deg: 20.0,
+            max_deg: 90.0,
+        };
+        // Spatial success with too little rotation: two different verdicts.
+        let r = rep(true, RotationOutcome::NotReached, Some(12.0)).report(Some(&rule));
+        assert!(
+            r.spatial_ok && r.spatial.contains("Target reached") && r.spatial.contains("fruit 3/4")
+        );
+        let (outcome, text) = r.rotation.expect("rotation is assessed");
+        assert_eq!(outcome, RotationOutcome::NotReached);
+        assert!(
+            text.contains("Not reached")
+                && text.contains("12° toward supination")
+                && text.contains("20-90°"),
+            "{text}"
+        );
+        // Rotation reached while the target was missed.
+        let r = rep(false, RotationOutcome::Reached, Some(45.0)).report(Some(&rule));
+        assert!(!r.spatial_ok && r.spatial.contains("Target not reached"));
+        assert!(r.rotation.as_ref().unwrap().1.starts_with("Reached: 45°"));
+        // The other outcomes.
+        let text = |o, p| rep(true, o, p).report(Some(&rule)).rotation.unwrap().1;
+        assert!(text(RotationOutcome::Exceeded, Some(140.0)).starts_with("Past the set range"));
+        assert!(
+            text(RotationOutcome::NotReached, Some(-15.0))
+                .contains("did not turn toward supination")
+        );
+        assert!(text(RotationOutcome::Unavailable, None).starts_with("Unavailable"));
+    }
+
+    #[test]
+    fn nothing_is_reported_about_rotation_when_it_is_not_assessed() {
+        let r = rep(true, RotationOutcome::Disabled, None);
+        assert_eq!(r.report(None).rotation, None);
+        let rule = RotationRule::placeholder(RotationDirection::Pronation);
+        assert_eq!(
+            r.report(Some(&rule)).rotation,
+            None,
+            "a disabled outcome is never worded"
+        );
+        assert!(r.report(None).spatial_ok);
     }
 
     #[test]

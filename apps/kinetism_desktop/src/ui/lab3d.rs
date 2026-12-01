@@ -18,8 +18,8 @@ use crate::forearm::{ForearmRotation, RotationDirection, Unreliable};
 use crate::game::Stage;
 use crate::math::Vec3;
 use crate::pnf3d::{
-    Assistance, Difficulty, ElbowMode, Frame, Phase, PnfConfig, PnfEvent, PnfPattern, RotationRule,
-    Round3d, Trajectory,
+    Assistance, Difficulty, ElbowMode, Frame, Phase, PnfConfig, PnfEvent, PnfPattern, RepResult,
+    RotationOutcome, RotationRule, Round3d, Trajectory,
 };
 use crate::scenarios::Scenario;
 use crate::sensor::Source;
@@ -75,6 +75,8 @@ pub struct LabState {
     demo_timer: f64,
     /// Smoothed segment directions for drawing only (never used for scoring).
     shown: Option<(Vec3, Option<Vec3>, Vec3)>,
+    /// The latest scored repetition, for the two-result panel.
+    pub last_rep: Option<RepResult>,
     trail: VecDeque<Vec3>,
     feedback: Vec<String>,
     feedback_left: f64,
@@ -95,6 +97,7 @@ impl LabState {
             demo: None,
             demo_timer: 0.0,
             shown: None,
+            last_rep: None,
             trail: VecDeque::new(),
             feedback: Vec::new(),
             feedback_left: 0.0,
@@ -173,6 +176,7 @@ impl LabState {
         match event {
             PnfEvent::RepScored(rep) => {
                 self.say(rep.feedback().into_iter().map(String::from).collect());
+                self.last_rep = Some(rep.clone());
             }
             PnfEvent::RepDiscarded => self.say(vec![
                 "Movement tracking unavailable. This rep was not counted".into(),
@@ -1034,6 +1038,47 @@ impl KinetismApp {
         }
     }
 
+    /// The latest repetition as two separate results: spatial and rotation.
+    fn draw_rep_report(&self, painter: &egui::Painter, at: Pos2, rule: Option<&RotationRule>) {
+        let mut y = at.y;
+        let mut line = |text: String, colour: Color32, size: f32| {
+            let galley = painter.layout(text, FontId::proportional(size), colour, 560.0);
+            painter.galley(Pos2::new(at.x, y), galley.clone(), colour);
+            y += galley.size().y + 3.0;
+        };
+        line("Last repetition".into(), theme::MUTED, 13.0);
+        let Some(rep) = &self.lab.last_rep else {
+            line("none yet".into(), theme::FAINT, 14.0);
+            return;
+        };
+        let report = rep.report(rule);
+        line(
+            format!("Path and fruit: {}", report.spatial),
+            if report.spatial_ok {
+                theme::GOOD
+            } else {
+                theme::WARN
+            },
+            14.0,
+        );
+        match report.rotation {
+            Some((outcome, text)) => line(
+                format!("Forearm rotation: {text}"),
+                match outcome {
+                    RotationOutcome::Reached => theme::GOOD,
+                    RotationOutcome::Unavailable => theme::MUTED,
+                    _ => theme::WARN,
+                },
+                14.0,
+            ),
+            None => line(
+                "Forearm rotation: not assessed (shown, not scored)".into(),
+                theme::FAINT,
+                14.0,
+            ),
+        }
+    }
+
     /// The real Fruit PNF game (levels 1-2) in 3D: the same renderer, arm and
     /// kinematics as the Lab, with the game's countdown, score and result.
     pub(crate) fn game_canvas_3d(&mut self, ui: &mut egui::Ui) {
@@ -1099,6 +1144,31 @@ impl KinetismApp {
             16.0,
             theme::MUTED,
         );
+        self.draw_rep_report(
+            &painter,
+            rect.left_top() + Vec2::new(22.0, 190.0),
+            round.config.rotation.as_ref(),
+        );
+        // Round summary: the two results stay separate to the end.
+        let summary = (stage == Stage::Finished).then(|| {
+            let assessed = round
+                .results
+                .iter()
+                .filter(|r| r.rotation != RotationOutcome::Disabled)
+                .count();
+            let reached = round
+                .results
+                .iter()
+                .filter(|r| r.rotation == RotationOutcome::Reached)
+                .count();
+            if assessed == 0 {
+                "Forearm rotation was not assessed in this round".to_string()
+            } else {
+                format!(
+                    "Forearm rotation reached in {reached} of {assessed} reps (separate from the score)"
+                )
+            }
+        });
         if stage == Stage::Playing {
             let instruction = match phase {
                 Phase::GoToStart => "Move your hand to the glowing Start ring",
@@ -1186,6 +1256,327 @@ impl KinetismApp {
                 self.tracker.start_neutral_capture();
             }
         }
+        if stage == Stage::Finished {
+            self.result_overlay(ui, rect);
+        }
+        if let Some(text) = summary {
+            hud(
+                text,
+                rect.center() + Vec2::new(0.0, 225.0),
+                Align2::CENTER_CENTER,
+                16.0,
+                theme::TEXT,
+            );
+        }
+    }
+
+    /// A reach round (tabletop sliding or supine lift) in 3D: the live arm and
+    /// glowing targets on a sphere around the shoulder.
+    pub(crate) fn game_canvas_reach(&mut self, ui: &mut egui::Ui) {
+        let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
+        let rect = response.rect;
+        painter.rect_filled(rect, 14.0, Color32::from_rgb(0x0E, 0x18, 0x1E));
+        self.scene_input(ui, &response);
+        let painter = painter.with_clip_rect(rect);
+        let Some(game) = self.play.game.as_ref() else {
+            return;
+        };
+        let crate::game::Mode::Reach(round) = &game.mode else {
+            return;
+        };
+        let stage = game.stage;
+        let opts = SceneOpts {
+            round: None,
+            show_reference: false,
+            view: ViewMode::Anatomical,
+            config: self.lab.config,
+            hud: true,
+        };
+        self.paint_scene(&painter, rect, self.lab.camera, &opts);
+        let scene = Scene {
+            camera: self.lab.camera,
+            rect,
+        };
+        // The path the hand follows, then the targets.
+        let path: Vec<Pos2> = round
+            .targets
+            .iter()
+            .filter_map(|t| scene.project(t.anchor(round.reach)).map(|p| p.pos))
+            .collect();
+        if path.len() > 1 {
+            painter.add(Shape::line(
+                path,
+                Stroke::new(2.0, rgba(theme::ACCENT, 0.25)),
+            ));
+        }
+        for (i, target) in round.targets.iter().enumerate() {
+            let Some(q) = scene.project(target.anchor(round.reach)) else {
+                continue;
+            };
+            let radius = (0.075 * q.scale).clamp(8.0, 60.0);
+            let current = !round.finished() && i == round.index;
+            let done = round.rep > 0 || i < round.index;
+            let colour = if current {
+                theme::ACCENT
+            } else if done {
+                rgba(theme::GOOD, 0.45)
+            } else {
+                rgba(theme::FAINT, 0.9)
+            };
+            painter.circle_filled(q.pos, radius, rgba(colour, 0.35));
+            painter.circle_stroke(q.pos, radius, Stroke::new(3.0, colour));
+            painter.text(
+                q.pos,
+                Align2::CENTER_CENTER,
+                (i + 1).to_string(),
+                FontId::proportional(radius.max(12.0)),
+                colour,
+            );
+            if current && round.hold > 0.0 {
+                let p = (round.hold / round.kind.hold_seconds()).clamp(0.0, 1.0) as f32;
+                painter.circle_filled(q.pos, radius * p, rgba(theme::ACCENT, 0.6));
+            }
+        }
+        let hud = |text: String, at: Pos2, align: Align2, size: f32, color: Color32| {
+            painter.text(
+                at + Vec2::new(2.0, 2.0),
+                align,
+                &text,
+                FontId::proportional(size),
+                Color32::from_black_alpha(150),
+            );
+            painter.text(at, align, text, FontId::proportional(size), color);
+        };
+        hud(
+            format!("{}", round.points),
+            rect.right_top() + Vec2::new(-24.0, 56.0),
+            Align2::RIGHT_TOP,
+            40.0,
+            Color32::from_rgb(0xFF, 0xD5, 0x4F),
+        );
+        hud(
+            format!(
+                "Round {}/{}  ·  Target {}/{}  ·  Reached {}/{}",
+                (round.rep + 1).min(round.reps),
+                round.reps,
+                (round.index + 1).min(round.targets.len()),
+                round.targets.len(),
+                round.hits,
+                round.total_targets()
+            ),
+            rect.left_top() + Vec2::new(22.0, 120.0),
+            Align2::LEFT_TOP,
+            20.0,
+            theme::TEXT,
+        );
+        if stage == Stage::Playing {
+            let hint = round.kind.hint();
+            let label = round.current().map_or("", |t| t.label);
+            let text = if label.is_empty() {
+                hint.to_string()
+            } else {
+                format!("{label}. {hint}")
+            };
+            if round.kind == crate::game::reach::ReachKind::Isometric {
+                hud(
+                    format!(
+                        "Held {:.1} of {:.0} seconds",
+                        round.hold,
+                        round.kind.hold_seconds()
+                    ),
+                    rect.center_top() + Vec2::new(0.0, 100.0),
+                    Align2::CENTER_CENTER,
+                    28.0,
+                    theme::ACCENT,
+                );
+            }
+            hud(
+                text,
+                Pos2::new(rect.center().x, rect.bottom() - 26.0),
+                Align2::CENTER_BOTTOM,
+                20.0,
+                Color32::WHITE,
+            );
+        }
+        if let Stage::Countdown(left) = stage {
+            painter.rect_filled(rect, 14.0, Color32::from_black_alpha(90));
+            hud(
+                format!("{}", left.ceil() as u32),
+                rect.center(),
+                Align2::CENTER_CENTER,
+                120.0,
+                Color32::WHITE,
+            );
+        }
+        if self.play.paused {
+            painter.rect_filled(rect, 14.0, Color32::from_black_alpha(140));
+            hud(
+                "Paused".into(),
+                rect.center(),
+                Align2::CENTER_CENTER,
+                56.0,
+                Color32::WHITE,
+            );
+        }
+        if stage == Stage::Playing && !self.tracker.has_fresh_data() {
+            hud(
+                "No live sensor data: the round is waiting".into(),
+                rect.center() - Vec2::new(0.0, 120.0),
+                Align2::CENTER_CENTER,
+                22.0,
+                theme::WARN,
+            );
+        }
+        self.view_controls(ui, rect, false);
+        if stage == Stage::Finished {
+            self.result_overlay(ui, rect);
+        }
+    }
+
+    /// Level 0 in 3D: an apple outline floats in front of the body. The hand
+    /// has to follow it in depth too, so the outline is drawn with a drop line
+    /// to the floor under the next checkpoint.
+    pub(crate) fn game_canvas_apple3d(&mut self, ui: &mut egui::Ui) {
+        let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
+        let rect = response.rect;
+        painter.rect_filled(rect, 14.0, Color32::from_rgb(0x0E, 0x18, 0x1E));
+        self.scene_input(ui, &response);
+        let painter = painter.with_clip_rect(rect);
+        let Some(game) = self.play.game.as_ref() else {
+            return;
+        };
+        let crate::game::Mode::Apple3d(round) = &game.mode else {
+            return;
+        };
+        let stage = game.stage;
+        let opts = SceneOpts {
+            round: None,
+            show_reference: false,
+            view: ViewMode::Anatomical,
+            config: self.lab.config,
+            hud: true,
+        };
+        self.paint_scene(&painter, rect, self.lab.camera, &opts);
+        let scene = Scene {
+            camera: self.lab.camera,
+            rect,
+        };
+        let tracer = &round.tracer;
+        let between = round.pause > 0.0;
+        if !between {
+            let all: Vec<Pos2> = tracer
+                .path
+                .points
+                .iter()
+                .chain(tracer.path.points.first())
+                .filter_map(|p| scene.project(*p).map(|q| q.pos))
+                .collect();
+            if all.len() > 1 {
+                painter.add(Shape::line(
+                    all,
+                    Stroke::new(3.0, rgba(Color32::from_rgb(214, 40, 40), 0.55)),
+                ));
+            }
+            let traced = tracer.next.min(tracer.path.points.len());
+            let done: Vec<Pos2> = tracer.path.points[..traced]
+                .iter()
+                .filter_map(|p| scene.project(*p).map(|q| q.pos))
+                .collect();
+            if done.len() > 1 {
+                painter.add(Shape::line(done, Stroke::new(5.0, theme::GOOD)));
+            }
+            let goal = tracer.goal();
+            scene.drop_shadow(&painter, goal, 0.05);
+            if let Some(q) = scene.project(goal) {
+                let radius = (tracer.tolerance * q.scale as f64).clamp(8.0, 60.0) as f32;
+                painter.circle_filled(q.pos, radius, rgba(theme::ACCENT, 0.3));
+                painter.circle_stroke(q.pos, radius, Stroke::new(3.0, theme::ACCENT));
+                if !tracer.started {
+                    painter.text(
+                        q.pos - Vec2::new(0.0, radius + 12.0),
+                        Align2::CENTER_BOTTOM,
+                        "START",
+                        FontId::proportional(18.0),
+                        theme::ACCENT,
+                    );
+                }
+            }
+        }
+        let hud = |text: String, at: Pos2, align: Align2, size: f32, color: Color32| {
+            painter.text(
+                at + Vec2::new(2.0, 2.0),
+                align,
+                &text,
+                FontId::proportional(size),
+                Color32::from_black_alpha(150),
+            );
+            painter.text(at, align, text, FontId::proportional(size), color);
+        };
+        hud(
+            format!("{}", round.points),
+            rect.right_top() + Vec2::new(-24.0, 56.0),
+            Align2::RIGHT_TOP,
+            40.0,
+            Color32::from_rgb(0xFF, 0xD5, 0x4F),
+        );
+        hud(
+            format!(
+                "Apple {}/{}  ·  Traced {:.0}%",
+                (round.done + 1).min(crate::game::APPLES_PER_ROUND),
+                crate::game::APPLES_PER_ROUND,
+                tracer.coverage() * 100.0
+            ),
+            rect.left_top() + Vec2::new(22.0, 120.0),
+            Align2::LEFT_TOP,
+            20.0,
+            theme::TEXT,
+        );
+        if stage == Stage::Playing {
+            let text = if between {
+                "Apple done! Next apple coming…"
+            } else if !tracer.started {
+                "Move your hand to the glowing START circle. The apple is in front of you."
+            } else {
+                "Follow the red outline with your hand: keep it at the right depth too"
+            };
+            hud(
+                text.into(),
+                Pos2::new(rect.center().x, rect.bottom() - 26.0),
+                Align2::CENTER_BOTTOM,
+                20.0,
+                Color32::WHITE,
+            );
+        }
+        if let Stage::Countdown(left) = stage {
+            painter.rect_filled(rect, 14.0, Color32::from_black_alpha(90));
+            hud(
+                format!("{}", left.ceil() as u32),
+                rect.center(),
+                Align2::CENTER_CENTER,
+                120.0,
+                Color32::WHITE,
+            );
+        }
+        if self.play.paused {
+            painter.rect_filled(rect, 14.0, Color32::from_black_alpha(140));
+            hud(
+                "Paused".into(),
+                rect.center(),
+                Align2::CENTER_CENTER,
+                56.0,
+                Color32::WHITE,
+            );
+        }
+        if stage == Stage::Playing && !self.tracker.has_fresh_data() {
+            hud(
+                "No live sensor data: the round is waiting".into(),
+                rect.center() - Vec2::new(0.0, 120.0),
+                Align2::CENTER_CENTER,
+                22.0,
+                theme::WARN,
+            );
+        }
+        self.view_controls(ui, rect, false);
         if stage == Stage::Finished {
             self.result_overlay(ui, rect);
         }
@@ -1326,6 +1717,53 @@ impl KinetismApp {
         }
         if opts.hud {
             self.draw_lab_hud(painter, rect, side, opts.round);
+        }
+    }
+
+    /// A given arm drawn in the same 3D scene (used for the scripted test
+    /// demonstration and the sensor placement picture). Visual only.
+    pub(crate) fn paint_demo_arm(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        camera: OrbitCamera,
+        sk: &ArmSkeleton,
+        sensors: Option<[bool; 2]>,
+    ) {
+        painter.rect_filled(rect, 12.0, Color32::from_black_alpha(120));
+        let clipped = painter.with_clip_rect(rect);
+        let scene = Scene { camera, rect };
+        draw_floor_and_body(&scene, &clipped, self.side());
+        draw_arm(&scene, &clipped, sk, 1.0, false, false);
+        // Sensor A: lateral upper arm. Sensor B: back of the forearm.
+        if let Some(ok) = sensors {
+            let out = Vec3::X.scale(self.side().sign() * 0.045);
+            let back = Vec3::Y.scale(-0.045);
+            let marks = [
+                (
+                    "A",
+                    sk.shoulder + (sk.elbow - sk.shoulder).scale(0.5) + out,
+                    ok[0],
+                ),
+                (
+                    "B",
+                    sk.elbow + (sk.wrist - sk.elbow).scale(0.5) + back,
+                    ok[1],
+                ),
+            ];
+            for (label, at, good) in marks {
+                if let Some(q) = scene.project(at) {
+                    let colour = if good { theme::GOOD } else { theme::WARN };
+                    clipped.circle_filled(q.pos, 11.0, colour);
+                    clipped.text(
+                        q.pos,
+                        Align2::CENTER_CENTER,
+                        label,
+                        FontId::proportional(14.0),
+                        theme::BG,
+                    );
+                }
+            }
         }
     }
 
@@ -1685,7 +2123,7 @@ impl KinetismApp {
             );
         }
         // Forearm rotation block, bottom right
-        let centre = rect.right_bottom() + Vec2::new(-130.0, -96.0);
+        let centre = rect.right_bottom() + Vec2::new(-130.0, -120.0);
         let est = self.tracker.forearm_rotation;
         rotation_dial(
             painter,

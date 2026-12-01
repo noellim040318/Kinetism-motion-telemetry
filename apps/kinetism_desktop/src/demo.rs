@@ -53,6 +53,10 @@ pub fn setup(app: &mut KinetismApp) {
     if s == "calibrate" {
         app.tracker.start_rest_capture();
     }
+    if std::env::var("KINETISM_ASSESS_ROTATION").is_ok() {
+        // Demo switch: the physiotherapist setting for forearm-rotation assessment.
+        app.play.assess_rotation = true;
+    }
     if s == "lab" {
         if let Ok(options) = std::env::var("KINETISM_LAB_OPTS")
             && let Some(side) = app.lab.apply_demo_options(&options)
@@ -112,6 +116,7 @@ fn seed(app: &mut KinetismApp) {
             mmt_rationale: mmt.rationale,
             mmt_source: MmtSource::Auto,
             auto_mmt_grade: Some(mmt.grade),
+            mmt_modifier: None,
             attempt_number: i as u32 + 1,
             elbow_flexion_degrees: Some(6.0),
             plane_degrees: Some(8.0),
@@ -139,6 +144,7 @@ fn seed(app: &mut KinetismApp) {
             mmt_rationale: mmt.rationale,
             mmt_source: MmtSource::Auto,
             auto_mmt_grade: Some(mmt.grade),
+            mmt_modifier: None,
             attempt_number: i as u32 + 1,
             elbow_flexion_degrees: Some(*angle),
             plane_degrees: None,
@@ -185,6 +191,8 @@ fn seed(app: &mut KinetismApp) {
                     - Duration::minutes(i as i64),
             ),
             source: "kinetism-desktop".into(),
+            plan_item_id: None,
+            assistance_mode: None,
         });
     }
     games.sort_by_key(|g| std::cmp::Reverse(g.recorded_at));
@@ -252,7 +260,10 @@ pub fn autopilot(app: &mut KinetismApp, dt: f64) {
             let Some(game) = app.play.game.as_ref() else {
                 return;
             };
-            if matches!(game.mode, Mode::Pnf3d(_)) {
+            if matches!(
+                game.mode,
+                Mode::Pnf3d(_) | Mode::Reach(_) | Mode::Apple3d(_)
+            ) {
                 // A 3D round is played by the simulator's reference scenario.
                 return;
             }
@@ -265,7 +276,7 @@ pub fn autopilot(app: &mut KinetismApp, dt: f64) {
                         t.path.points[(t.next + 3).min(t.path.points.len() - 1)]
                     }
                 }
-                Mode::Pnf3d(_) => unreachable!("handled above"),
+                Mode::Pnf3d(_) | Mode::Reach(_) | Mode::Apple3d(_) => unreachable!("handled above"),
                 Mode::Pnf(round) => match round.phase {
                     Phase::GoToStart | Phase::Return | Phase::Done => round.path.start,
                     Phase::Swipe => {

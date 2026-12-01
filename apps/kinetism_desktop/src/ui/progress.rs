@@ -513,6 +513,7 @@ mod tests {
             mmt_rationale: String::new(),
             mmt_source: MmtSource::Auto,
             auto_mmt_grade: Some(grade),
+            mmt_modifier: None,
             attempt_number: 1,
             elbow_flexion_degrees: None,
             plane_degrees: None,
@@ -541,6 +542,8 @@ mod tests {
             max_elevation_deg: 90.0,
             recorded_at: when,
             source: "test".into(),
+            plan_item_id: None,
+            assistance_mode: None,
         }
     }
 
