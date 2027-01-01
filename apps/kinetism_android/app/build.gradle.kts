@@ -54,7 +54,8 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.kinetism.app"
+        // Its own id, so the prototype installs beside the original app and never touches its data.
+        applicationId = "com.kinetism.pt"
         minSdk = 26
         targetSdk = 37
         versionCode = 1

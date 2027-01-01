@@ -22,6 +22,14 @@ android {
 
     testOptions {
         unitTests.isIncludeAndroidResources = true
+        // -PresearchSample makes ResearchSampleGeneratorTest write a synthetic recording to build/research-samples.
+        unitTests.all { test ->
+            if (project.hasProperty("researchSample")) {
+                val samples = layout.buildDirectory.dir("research-samples")
+                test.systemProperty("kinetism.sampleDir", samples.get().asFile.absolutePath)
+                test.outputs.upToDateWhen { false }
+            }
+        }
     }
 }
 
@@ -35,5 +43,6 @@ dependencies {
     testImplementation(libs.junit)
     testImplementation(libs.kotlin.test)
     testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.kotlinx.serialization.json)
     testImplementation(libs.robolectric)
 }

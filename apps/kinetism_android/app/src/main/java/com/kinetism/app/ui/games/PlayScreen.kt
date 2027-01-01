@@ -34,6 +34,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.kinetism.app.demo.startDemoRecording
 import com.kinetism.app.settings.Settings
 import com.kinetism.app.ui.PatientDeps
 import com.kinetism.app.ui.common.KScaffold
@@ -103,9 +104,24 @@ fun PlayScreen(
         remember(arm, deps.isDemo, patient, repository, history) {
             PlayEnv(arm, deps.isDemo, patient, deps.container.scope, history, repository::saveGameSession)
         }
-    SideEffect { session.env = env }
     LaunchedEffect(settings.voiceEnabled) { session.setVoiceEnabled(settings.voiceEnabled) }
     LaunchedEffect(arm, side) { arm.setSide(side) }
+    val target =
+        remember(planRows, planItemId) {
+            if (planItemId == WARMUP_APPLE_ID) PlayTarget.Warmup else planRows?.let { resolvePlayTarget(planItemId, it, Instant.now()) }
+        }
+    SideEffect {
+        val record = { spec: RoundSpec, live: LiveArmState ->
+            if (spec.warmup) {
+                null
+            } else {
+                val plan = (target as? PlayTarget.Exercise)?.plan
+                deps.startDemoRecording(spec.level.key, spec.title, plan?.version, live, session.keepMovement, plan?.id)
+            }
+        }
+        env.record = record
+        session.env = env
+    }
     // The screen ticks the live arm itself, then steps the round with that same state.
     LaunchedEffect(arm, session) {
         var last = 0L
@@ -116,10 +132,6 @@ fun PlayScreen(
             session.step(arm.tick(), dt)
         }
     }
-    val target =
-        remember(planRows, planItemId) {
-            if (planItemId == WARMUP_APPLE_ID) PlayTarget.Warmup else planRows?.let { resolvePlayTarget(planItemId, it, Instant.now()) }
-        }
     val rom = remember(measurements, side) { bestAbductionPeak(measurements, side) }
     val spec = remember(target, side, rom) { target?.let { roundSpec(it, side, rom) } }
     val result = session.result
@@ -294,6 +306,8 @@ private fun Briefing(
         )
     }
     cal.notice?.let { Banner(it, tone = Tone.WARN, actionLabel = "OK", onAction = arm::clearNotice) }
+    if (session.keptOnPain) Banner("The movement up to the stop is kept for your physiotherapist to replay.", tone = Tone.INFO)
+    if (isDemo && !spec.warmup && !cal.simulated) KeepMovementRow(session.keepMovement) { session.keepMovement = it }
     if (cal.isCalibrated) {
         ReadyCard(cal, arm, spec.level, linkLive, onConnectSensor)
     } else {
@@ -339,6 +353,26 @@ private fun SensorLive(
 @Composable
 private fun SensorChip(hasLiveData: Boolean) {
     if (hasLiveData) Pill("Sensor", tone = Tone.GOOD) else Pill("No data", tone = Tone.WARN)
+}
+
+/** Demo with a real sensor: recording a person's movement is their choice, off until ticked. */
+@Composable
+internal fun KeepMovementRow(
+    keep: Boolean,
+    onChange: (Boolean) -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(value = keep, role = Role.Checkbox, onValueChange = onChange),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Checkbox(
+            checked = keep,
+            onCheckedChange = null,
+            colors = CheckboxDefaults.colors(checkedColor = Kin.Accent, checkmarkColor = Kin.OnPrimary),
+        )
+        Spacer(Modifier.width(8.dp))
+        Text("Keep this movement on this phone for my physiotherapist to replay", style = MaterialTheme.typography.bodyMedium)
+    }
 }
 
 @Composable
@@ -474,10 +508,10 @@ private fun ReadyCard(
                 color = Kin.Faint,
             )
         }
-        if (cal.forearmMissing && diagonal) {
+        if (cal.forearmMissing) {
             Spacer(Modifier.height(6.dp))
             Text(
-                "The forearm sensor is not reporting: the diagonals need it to place the hand.",
+                "The forearm sensor is not reporting: this exercise needs it to place the hand.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = Kin.Warn,
             )

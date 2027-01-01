@@ -38,6 +38,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.kinetism.app.BuildConfig
 import com.kinetism.app.R
 import com.kinetism.data.backend.BackendException
 import com.kinetism.data.backend.KinetismBackend
@@ -122,7 +123,7 @@ private fun Welcome(
     KCard {
         Text("Try the demo", style = MaterialTheme.typography.titleMedium)
         Text(
-            "Synthetic patients and a simulated sensor. Nothing is sent anywhere, and the demo is cleared when you leave it.",
+            demoIntroText(engineeringAvailable = BuildConfig.DEBUG),
             style = MaterialTheme.typography.bodyMedium,
             color = Kin.Muted,
         )
@@ -266,3 +267,7 @@ private fun PasswordField(
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
     )
 }
+
+/** Leaving the demo clears its patients and results, not the engineering recording files of a debug build. */
+internal fun demoIntroText(engineeringAvailable: Boolean): String = "Synthetic patients and a simulated sensor. Nothing is sent anywhere, and the demo's data is cleared when you leave it." +
+    if (engineeringAvailable) " Engineering recording files are separate: they stay on this phone." else ""

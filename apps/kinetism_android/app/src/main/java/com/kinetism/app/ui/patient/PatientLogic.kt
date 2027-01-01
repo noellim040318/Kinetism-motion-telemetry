@@ -1,5 +1,6 @@
 package com.kinetism.app.ui.patient
 
+import com.kinetism.app.demo.FunctionalTasks
 import com.kinetism.data.backend.Timestamps
 import com.kinetism.data.model.GameSessionRow
 import com.kinetism.data.model.MmtAssessmentRow
@@ -205,7 +206,7 @@ fun suggestedPlanItems(level: Int): List<PlanItemRow> = suggestItems(level).map 
  * words. The game's "Level N - " prefix is dropped: it is the game's level, not the
  * plan's exercise level, and showing both confuses (same rule as the physio screens).
  */
-fun exerciseTitle(key: String): String = GameLevel
+fun exerciseTitle(key: String): String = FunctionalTasks.byKey(key)?.title ?: GameLevel
     .fromKey(key)
     ?.title
     ?.substringAfter(" - ")
@@ -318,7 +319,7 @@ fun exerciseLines(
         modeLabel = modeLabel(item.assistanceMode),
         doneToday = rounds.any { localDay(it.recordedAt, zone) == today },
         bestScore = rounds.mapNotNull { it.gameScore }.maxOrNull(),
-        hasGame = GameLevel.fromKey(item.exerciseKey) != null,
+        hasGame = GameLevel.fromKey(item.exerciseKey) != null || FunctionalTasks.byKey(item.exerciseKey) != null,
     )
 }
 

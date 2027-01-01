@@ -40,21 +40,32 @@ enum class DemoRole { PATIENT, PHYSIO }
  */
 class DemoBackend(
     role: DemoRole,
+    /** Keeps the fictional records between accounts and restarts; null: they live only as long as this backend. */
+    private val store: DemoWorldStore? = null,
+    /** Which demo patient the patient role is; null: the first. Needs a [store]. */
+    patientId: String? = null,
     private val clock: () -> Instant = Instant::now,
 ) : KinetismBackend {
     override val isDemo: Boolean = true
 
-    private val world = DemoSeed.build(clock())
-    private val lock = Mutex()
+    private val world = store?.world ?: DemoSeed.build(clock())
+    private val lock = store?.lock ?: Mutex()
     private val inserted = MutableSharedFlow<NotificationRow>(extraBufferCapacity = 16)
     private val invites = mutableListOf<InviteRow>()
 
-    private val userId = if (role == DemoRole.PHYSIO) DemoIds.PHYSIO else DemoIds.PATIENT_USER_A
+    private val userId =
+        if (role == DemoRole.PHYSIO) {
+            DemoIds.PHYSIO
+        } else {
+            patientId?.let { store?.loginFor(it) } ?: DemoIds.PATIENT_USER_A
+        }
     private val state =
         MutableStateFlow<AuthState>(
             AuthState.SignedIn(userId, if (role == DemoRole.PHYSIO) "physio@demo.kinetism" else "patient@demo.kinetism", world.profiles.first { it.id == userId }, demo = true),
         )
     override val authState: StateFlow<AuthState> = state.asStateFlow()
+
+    private suspend fun <T> mutate(block: () -> T): T = lock.withLock { block().also { store?.save() } }
 
     private val isPhysio get() = userId == DemoIds.PHYSIO
 
@@ -101,22 +112,22 @@ class DemoBackend(
 
     override suspend fun fetchInvites(): List<InviteRow> = lock.withLock { if (isPhysio) invites.filter { visible(it.patientId) } else emptyList() }
 
-    override suspend fun upsertAssessment(row: MmtAssessmentRow): MmtAssessmentRow = lock.withLock {
+    override suspend fun upsertAssessment(row: MmtAssessmentRow): MmtAssessmentRow = mutate {
         if (!visible(row.patientId)) throw BackendException.Forbidden("You are not allowed to do that for this patient.")
-        world.assessments.firstOrNull { it.clientId == row.clientId }?.let { return@withLock it }
+        world.assessments.firstOrNull { it.clientId == row.clientId }?.let { return@mutate it }
         val stored = row.copy(id = UUID.randomUUID().toString(), status = MmtAssessmentRow.STATUS_PROVISIONAL, clinicalGrade = null, clinicalModifier = null, confirmedBy = null, confirmedAt = null, recordedBy = userId, createdAt = now())
         world.assessments += stored
         stored
     }
 
-    override suspend fun insertMeasurement(row: MeasurementRow) = lock.withLock {
+    override suspend fun insertMeasurement(row: MeasurementRow) = mutate {
         if (world.patients.none { it.id == row.patientId && it.userId == userId }) throw BackendException.Forbidden("Only the patient's own login records measurements.")
         if (world.measurements.none { it.clientId == row.clientId }) world.measurements += row.copy(id = UUID.randomUUID().toString())
     }
 
-    override suspend fun insertGameSession(row: GameSessionRow) = lock.withLock {
+    override suspend fun insertGameSession(row: GameSessionRow) = mutate {
         if (!visible(row.patientId)) throw BackendException.Forbidden("You are not allowed to do that for this patient.")
-        if (world.games.any { it.clientId == row.clientId }) return@withLock
+        if (world.games.any { it.clientId == row.clientId }) return@mutate
         val now = clock()
         val item =
             world.plans
@@ -135,7 +146,7 @@ class DemoBackend(
         grade: Int,
         modifier: String?,
         notes: String?,
-    ): MmtAssessmentRow = lock.withLock {
+    ): MmtAssessmentRow = mutate {
         val index = world.assessments.indexOfFirst { it.clientId == clientId }
         if (index < 0) throw BackendException.Rejected("Assessment not found")
         val current = world.assessments[index]
@@ -161,7 +172,7 @@ class DemoBackend(
         items: List<PlanItemRow>,
     ): PlanRow {
         val plan =
-            lock.withLock {
+            mutate {
                 if (!visible(patientId)) throw BackendException.Forbidden("You are not allowed to do that for this patient.")
                 if (items.isEmpty()) throw BackendException.Rejected("A plan needs at least one exercise")
                 items.forEach { if (it.assistanceMode == "passive" && !it.caregiverRequired) throw BackendException.Rejected("A passive exercise needs a caregiver") }
@@ -193,7 +204,7 @@ class DemoBackend(
         validUntil: Instant?,
     ): PlanRow {
         val (decided, patientLogin) =
-            lock.withLock {
+            mutate {
                 val index = world.plans.indexOfFirst { it.id == planId }
                 if (index < 0) throw BackendException.Rejected("Plan not found")
                 val current = world.plans[index]
@@ -223,7 +234,7 @@ class DemoBackend(
         return decided
     }
 
-    override suspend fun createPatient(row: NewPatientRow): PatientRow = lock.withLock {
+    override suspend fun createPatient(row: NewPatientRow): PatientRow = mutate {
         if (!isPhysio) throw BackendException.Forbidden("Only a physiotherapist registers patients.")
         if (world.patients.any { it.patientCode.equals(row.patientCode, ignoreCase = true) }) throw BackendException.Rejected("That is already used. Choose another.")
         val patient =
@@ -248,7 +259,7 @@ class DemoBackend(
     override suspend fun updatePatient(
         patientId: String,
         changes: PatientChanges,
-    ): PatientRow = lock.withLock {
+    ): PatientRow = mutate {
         if (!visible(patientId)) throw BackendException.Forbidden("You are not allowed to change this patient.")
         if (changes.clinicalNotes != null && !isPhysio) throw BackendException.Forbidden("Only a physiotherapist edits clinical notes.")
         val index = world.patients.indexOfFirst { it.id == patientId }
@@ -307,7 +318,7 @@ class DemoBackend(
     }
 
     override suspend fun markNotificationRead(id: String) {
-        lock.withLock { world.notifications.replaceAll { if (it.id == id && it.recipientId == userId) it.copy(readAt = now()) else it } }
+        mutate { world.notifications.replaceAll { if (it.id == id && it.recipientId == userId) it.copy(readAt = now()) else it } }
     }
 
     override suspend fun registerPushToken(token: String) = Unit
@@ -332,7 +343,7 @@ class DemoBackend(
                 body = body,
                 createdAt = now(),
             )
-        lock.withLock { world.notifications += row }
+        mutate { world.notifications += row }
         inserted.emit(row)
     }
 }

@@ -439,12 +439,14 @@ class Game private constructor(
      * new stroke rather than a slice across the gap.
      */
     fun interrupt() {
-        // The apple tracer only tests single hand positions, never segments.
+        // The apple tracers only test single hand positions, never segments; the 3D one also
+        // looks ahead along the outline, which must not reach across a gap.
         when (mode) {
             is Mode.Pnf -> mode.round.interrupt()
             is Mode.Pnf3d -> mode.round.interrupt()
             is Mode.Reach -> mode.round.interrupt()
-            is Mode.Apple, is Mode.Apple3d -> Unit
+            is Mode.Apple3d -> mode.round.tracer.interrupt()
+            is Mode.Apple -> Unit
         }
     }
 

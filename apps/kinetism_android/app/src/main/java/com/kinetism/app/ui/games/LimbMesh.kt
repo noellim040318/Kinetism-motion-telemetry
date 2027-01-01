@@ -1,5 +1,6 @@
 package com.kinetism.app.ui.games
 
+import com.kinetism.domain.clinical.Side
 import com.kinetism.domain.kinematics.ArmSkeleton
 import com.kinetism.domain.math.Vec3
 import kotlin.math.PI
@@ -30,6 +31,12 @@ const val HAND_VISUAL_LENGTH: Double = PALM_LENGTH + FINGER_LENGTH
 const val PALM_WIDTH: Double = 0.125
 private const val PALM_THICKNESS = 0.05
 
+/** Room for the measured arm and the rest of the body. */
+const val FIGURE_CAPACITY: Int = 2400
+
+/** Half the distance between the shoulder joints (arm lengths). */
+const val HALF_SHOULDERS: Double = 0.34
+
 /** Mesh colours, ARGB (desktop `limb3d.rs`). */
 object LimbColors {
     const val SLEEVE: Int = 0xFF2E8F83.toInt()
@@ -39,6 +46,10 @@ object LimbColors {
     const val HAND_SIDE: Int = 0xFFC28C68.toInt()
     const val PALM_LINE: Int = 0xFFBB8462.toInt()
     const val KNUCKLE: Int = 0xFF7C4D34.toInt()
+
+    /** Unmeasured context: deliberately greyer than the measured arm. */
+    const val BODY_CLOTH: Int = 0xFF56646E.toInt()
+    const val BODY_SKIN: Int = 0xFF8D8A88.toInt()
 }
 
 /** One lit quad (a triangle repeats a vertex), as an object for tests. */
@@ -118,7 +129,47 @@ class ArmMesh(
         size = 0
     }
 
-    /** The whole arm: sleeve on the upper arm, skin on the forearm, hand. */
+    /**
+     * The rest of the seated body, appended after the measured arm (body frame, arm lengths,
+     * the measured shoulder at the origin). Nothing here is measured: it is drawn muted, as
+     * context. The trunk, the legs and the other arm never move.
+     */
+    fun appendBody(side: Side): ArmMesh {
+        // Trunk centre line, on the far side of the measured shoulder.
+        val cx = -side.sign * HALF_SHOULDERS
+        val cloth = LimbColors.BODY_CLOTH
+        val skin = LimbColors.BODY_SKIN
+        // Neck and head, with a small nose so the facing direction reads.
+        tube(cx, 0.0, 0.04, cx, 0.02, 0.24, NECK_PROFILE, 0.0, 1.0, 0.0, skin)
+        sphere(cx, 0.03, 0.39, 0.17, skin)
+        sphere(cx, 0.20, 0.37, 0.035, skin)
+        // Torso: flatter front to back than it is wide.
+        tube(cx, 0.0, 0.08, cx, 0.0, -0.90, TORSO_PROFILE, 0.0, 1.0, 0.0, cloth, 0.55)
+        // Shoulder girdle out to both joints.
+        tube(cx, 0.0, 0.0, 0.0, 0.0, 0.0, GIRDLE_PROFILE, 0.0, 1.0, 0.0, cloth)
+        tube(cx, 0.0, 0.0, 2.0 * cx, 0.0, 0.0, GIRDLE_PROFILE, 0.0, 1.0, 0.0, cloth)
+        // Pelvis.
+        tube(cx, 0.0, -0.82, cx, 0.0, -1.02, PELVIS_PROFILE, 0.0, 1.0, 0.0, cloth, 0.7)
+        for (leg in LEG_SIDES) {
+            val x = cx + leg * 0.14
+            tube(x, 0.0, -0.95, x, 0.72, -0.97, THIGH_PROFILE, 0.0, 0.0, 1.0, cloth)
+            sphere(x, 0.72, -0.97, 0.085, cloth)
+            tube(x, 0.72, -0.97, x, 0.72, -1.65, SHANK_PROFILE, 0.0, 1.0, 0.0, skin)
+            sphere(x, 0.72, -1.65, 0.05, skin)
+            tube(x, 0.68, -1.68, x, 0.95, -1.70, FOOT_PROFILE, 0.0, 0.0, 1.0, cloth)
+        }
+        // The other arm rests with its hand on the lap.
+        val o = 2.0 * cx
+        sphere(o, 0.0, 0.0, 0.095, cloth)
+        tube(o, 0.0, 0.0, o, 0.02, -0.56, UPPER_PROFILE, 0.0, 1.0, 0.0, cloth)
+        sphere(o, 0.02, -0.56, 0.068, skin)
+        val hx = cx - side.sign * 0.14
+        tube(o, 0.02, -0.56, hx, 0.34, -0.82, FOREARM_PROFILE, 0.0, 1.0, 0.0, skin)
+        sphere(hx, 0.37, -0.84, 0.055, skin)
+        return this
+    }
+
+    /** The whole arm: sleeve on the upper arm, skin on the forearm, hand. Only the upper arm while the forearm is not measured. */
     fun build(sk: ArmSkeleton): ArmMesh {
         size = 0
         val s = sk.shoulder
@@ -131,10 +182,11 @@ class ArmMesh(
         // The hint (world y) keeps the cross-section orientation stable between frames.
         tube(s.x, s.y, s.z, mx, my, mz, UPPER_PROFILE, 0.0, 1.0, 0.0, LimbColors.SLEEVE)
         tube(mx, my, mz, e.x, e.y, e.z, LOWER_UPPER_PROFILE, 0.0, 1.0, 0.0, LimbColors.SKIN)
-        // Forearm tapers toward the wrist.
-        tube(e.x, e.y, e.z, w.x, w.y, w.z, FOREARM_PROFILE, 0.0, 1.0, 0.0, LimbColors.SKIN)
         sphere(s.x, s.y, s.z, 0.095, LimbColors.SLEEVE)
         sphere(e.x, e.y, e.z, 0.068, LimbColors.SKIN)
+        if (!sk.forearmMeasured) return this
+        // Forearm tapers toward the wrist.
+        tube(e.x, e.y, e.z, w.x, w.y, w.z, FOREARM_PROFILE, 0.0, 1.0, 0.0, LimbColors.SKIN)
         sphere(w.x, w.y, w.z, 0.042, LimbColors.SKIN)
         hand(sk)
         return this
@@ -305,6 +357,8 @@ class ArmMesh(
         hintY: Double,
         hintZ: Double,
         color: Int,
+        /** Flattens the cross-section along its second axis. */
+        flat: Double = 1.0,
     ) {
         val stations = profile.size / 2
         val axX = bX - aX
@@ -322,9 +376,9 @@ class ArmMesh(
                 val s = sin(angle)
                 point(
                     k * MESH_SIDES + i,
-                    aX + axX * t + (ux * c + vx * s) * r,
-                    aY + axY * t + (uy * c + vy * s) * r,
-                    aZ + axZ * t + (uz * c + vz * s) * r,
+                    aX + axX * t + (ux * c + vx * s * flat) * r,
+                    aY + axY * t + (uy * c + vy * s * flat) * r,
+                    aZ + axZ * t + (uz * c + vz * s * flat) * r,
                 )
             }
         }
@@ -547,6 +601,15 @@ class ArmMesh(
     }
 
     private companion object {
+        val NECK_PROFILE = doubleArrayOf(0.0, 0.075, 1.0, 0.065)
+        val TORSO_PROFILE = doubleArrayOf(0.0, 0.16, 0.12, 0.27, 0.6, 0.20, 1.0, 0.24)
+        val GIRDLE_PROFILE = doubleArrayOf(0.0, 0.11, 1.0, 0.085)
+        val PELVIS_PROFILE = doubleArrayOf(0.0, 0.24, 1.0, 0.18)
+        val THIGH_PROFILE = doubleArrayOf(0.0, 0.13, 1.0, 0.085)
+        val SHANK_PROFILE = doubleArrayOf(0.0, 0.08, 0.3, 0.085, 1.0, 0.045)
+        val FOOT_PROFILE = doubleArrayOf(0.0, 0.06, 1.0, 0.04)
+        val LEG_SIDES = doubleArrayOf(-1.0, 1.0)
+
         /** Enough scratch points for the largest primitive (a sphere: (LAT + 1) * MESH_SIDES). */
         const val SCRATCH = 64
     }

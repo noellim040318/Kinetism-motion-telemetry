@@ -341,7 +341,7 @@ internal fun isInForce(
 }
 
 internal fun planItem(item: PlanItemRow): ReportPlanItem = ReportPlanItem(
-    title = GameLevel.fromKey(item.exerciseKey)?.title ?: item.exerciseKey,
+    title = com.kinetism.app.demo.FunctionalTasks.byKey(item.exerciseKey)?.title ?: GameLevel.fromKey(item.exerciseKey)?.title ?: item.exerciseKey,
     dose = dose(item),
     assistance = assistanceLabel(item.assistanceMode),
     caregiverRequired = item.caregiverRequired,
