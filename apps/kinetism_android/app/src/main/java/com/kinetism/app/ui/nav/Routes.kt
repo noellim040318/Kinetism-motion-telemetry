@@ -73,6 +73,41 @@ data class NewPlanRoute(
     val patientId: String,
 )
 
+// Demo only
+@Serializable
+data class ProgrammeRoute(
+    val patientId: String,
+)
+
+@Serializable
+data class HistoryRoute(
+    val patientId: String,
+)
+
+@Serializable
+data class OutcomesRoute(
+    val patientId: String,
+)
+
+@Serializable
+data class OutcomeSessionRoute(
+    val patientId: String,
+    val sessionId: String,
+)
+
+@Serializable
+data class ReplayAtRoute(
+    val patientId: String,
+    val sessionId: String,
+    val atMs: Long,
+)
+
+@Serializable
+data class ReplayRoute(
+    val patientId: String,
+    val sessionId: String,
+)
+
 @Serializable
 data object NewPatientRoute
 

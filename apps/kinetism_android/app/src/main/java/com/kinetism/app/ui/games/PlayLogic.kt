@@ -512,7 +512,7 @@ fun trackingMessage(
     !live.isCalibrated -> "Recalibration needed"
     !live.hasFreshData && mode is Mode.Pnf3d -> "Movement tracking unavailable"
     !live.hasFreshData -> "No live sensor data: the round is waiting"
-    mode is Mode.Pnf3d && live.pose?.forearmDir == null -> "Movement tracking unavailable: forearm sensor not reporting"
+    (mode is Mode.Pnf3d || mode is Mode.Reach || mode is Mode.Apple3d) && live.pose?.forearmDir == null -> "Movement tracking unavailable: forearm sensor not reporting"
     else -> null
 }
 

@@ -98,6 +98,9 @@ class SensorLink(
     private val queue = ArrayDeque<TimedFrame>()
     private val arrivals = ArrayDeque<Long>()
     private var stats = LinkStats()
+    private var lastFrameNanos: Long? = null
+    private var lastNotificationNanos: Long? = null
+    private var lastPairedNanos: Long? = null
 
     /** Runs [block] holding the link's lock, so a multi-step update is seen as one. */
     fun <R> atomically(block: SensorLink.() -> R): R = synchronized(lock) { block() }
@@ -113,8 +116,45 @@ class SensorLink(
             queue.clear()
             arrivals.clear()
             stats = LinkStats()
+            lastFrameNanos = null
+            clearNotificationAges()
         }
     }
+
+    /** Time since the last frame of this source; null before its first one. */
+    fun lastFrameAgeNanos(): Long? = synchronized(lock) { lastFrameNanos?.let { clock() - it } }
+
+    /*
+     * Runtime diagnostics only: nothing here is recorded or reaches the tracker. They are apart
+     * from [push] because the caller decides which notifications belong to the live connection.
+     */
+
+    /** A notification of [from] arrived; [paired] when it decoded to a frame with both orientations. */
+    fun noteNotification(
+        from: Source,
+        paired: Boolean,
+    ) {
+        synchronized(lock) {
+            if (source != from) return
+            val now = clock()
+            lastNotificationNanos = now
+            if (paired) lastPairedNanos = now
+        }
+    }
+
+    /** Starts the two ages again, for a new physical link or a new recording. */
+    fun clearNotificationAges() {
+        synchronized(lock) {
+            lastNotificationNanos = null
+            lastPairedNanos = null
+        }
+    }
+
+    /** Time since the last notification, malformed ones included; null before the first. */
+    fun lastNotificationAgeNanos(): Long? = synchronized(lock) { lastNotificationNanos?.let { clock() - it } }
+
+    /** Time since the last frame with both orientations; null before the first. */
+    fun lastPairedAgeNanos(): Long? = synchronized(lock) { lastPairedNanos?.let { clock() - it } }
 
     fun source(): Source = synchronized(lock) { source }
 
@@ -139,6 +179,7 @@ class SensorLink(
         synchronized(lock) {
             if (source != from) return
             val now = clock()
+            lastFrameNanos = now
             arrivals.addLast(now)
             while (arrivals.firstOrNull()?.let { now - it > RATE_WINDOW_NANOS } == true) {
                 arrivals.removeFirst()
@@ -200,7 +241,9 @@ class SensorLink(
     /** Injects a simulated packet through the same parser as Bluetooth data. */
     fun pushSimulated(payload: String) {
         synchronized(lock) {
-            when (val result = FrameParser.parse(payload)) {
+            val result = FrameParser.parse(payload)
+            noteNotification(Source.SIMULATOR, paired = result is FrameResult.Ok && result.frame.isPaired)
+            when (result) {
                 is FrameResult.Ok -> push(Source.SIMULATOR, result.frame)
                 is FrameResult.Err -> invalid(Source.SIMULATOR, result.error.message)
             }

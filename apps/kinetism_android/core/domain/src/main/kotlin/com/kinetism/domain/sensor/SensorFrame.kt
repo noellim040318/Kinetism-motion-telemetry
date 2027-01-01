@@ -14,7 +14,9 @@ import java.util.Locale
 data class SensorFrame(
     val upper: Quat?,
     val forearm: Quat?,
-)
+) {
+    val isPaired: Boolean get() = upper != null && forearm != null
+}
 
 /** A frame and its arrival time on a monotonic clock (nanoseconds). */
 data class TimedFrame(

@@ -39,6 +39,17 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        (application as KinetismApplication).container.engineeringRecording.setForeground(true)
+    }
+
+    override fun onStop() {
+        // A rotation or theme change is not the app leaving the screen.
+        if (!isChangingConfigurations) (application as KinetismApplication).container.engineeringRecording.setForeground(false)
+        super.onStop()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         deepLink = intent.getStringExtra(EXTRA_DEEP_LINK)

@@ -28,6 +28,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import no.nordicsemi.android.ble.BleManager
 import no.nordicsemi.android.ble.ktx.suspend
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -36,6 +37,9 @@ internal class PhysioBleManager(
     context: Context,
 ) : BleManager(context) {
     var onData: ((ByteArray) -> Unit)? = null
+
+    /** The link's services are gone, which includes every disconnection. */
+    var onLost: (() -> Unit)? = null
     private var telemetry: BluetoothGattCharacteristic? = null
 
     override fun isRequiredServiceSupported(gatt: BluetoothGatt): Boolean {
@@ -56,6 +60,7 @@ internal class PhysioBleManager(
 
     override fun onServicesInvalidated() {
         telemetry = null
+        onLost?.invoke()
     }
 }
 
@@ -69,13 +74,55 @@ internal class BleSource(
     private val scope: CoroutineScope,
     private val clock: () -> Long = System::nanoTime,
 ) {
-    private var job: Job? = null
+    /** Guards [current] and what a run owns or publishes. Never held across a suspension or a GATT call. */
+    private val lock = Any()
 
-    @Volatile private var manager: PhysioBleManager? = null
+    @Volatile private var current: Run? = null
 
     @Volatile private var lastDataNanos = 0L
 
-    private sealed interface SessionEnd {
+    /** One GATT connection attempt of a run. Tests replace it. */
+    internal var connect: suspend (Run, BleLinks) -> SessionEnd = { run, links -> session(run, links) }
+
+    /**
+     * One [start]. Its coroutine is only cancelled, not waited for, by the next one, so it may
+     * still be running: everything it does to shared state goes through here and is refused
+     * once it has been replaced.
+     */
+    internal inner class Run {
+        var job: Job? = null
+
+        /** Frees this run's GATT client; the argument says whether to disconnect first. */
+        private var release: ((Boolean) -> Unit)? = null
+
+        val isCurrent: Boolean get() = current === this
+
+        fun publish(state: LinkState): Unit = synchronized(lock) {
+            if (isCurrent) link.setState(Source.BLUETOOTH, state)
+        }
+
+        /** Takes charge of a GATT client. False, and nothing taken, when this run has been replaced. */
+        fun own(release: (Boolean) -> Unit): Boolean = synchronized(lock) {
+            isCurrent.also { if (it) this.release = release }
+        }
+
+        /** Frees this run's own client, never another run's. */
+        fun release(disconnect: Boolean) {
+            val owned = synchronized(lock) { release.also { release = null } }
+            owned?.invoke(disconnect)
+        }
+
+        fun deliver(
+            bytes: ByteArray,
+            name: String,
+            links: BleLinks,
+            linkId: Long,
+        ) {
+            if (isCurrent) receive(bytes, name, links, linkId) { isCurrent }
+        }
+    }
+
+    internal sealed interface SessionEnd {
         data class Dropped(
             val reason: String,
         ) : SessionEnd
@@ -85,31 +132,29 @@ internal class BleSource(
         ) : SessionEnd
     }
 
-    fun start() {
+    fun start(links: BleLinks) {
         stop()
-        job = scope.launch { run() }
+        val next = Run()
+        synchronized(lock) { current = next }
+        next.job = scope.launch { run(next, links) }
     }
 
     fun stop() {
-        job?.cancel()
-        job = null
-        manager?.let { m ->
-            m.onData = null
-            quietly { m.disconnect().enqueue() }
-            quietly { m.close() }
-        }
-        manager = null
+        val old = synchronized(lock) { current.also { current = null } } ?: return
+        old.job?.cancel()
+        old.release(disconnect = true)
     }
 
-    private fun set(state: LinkState) = link.setState(Source.BLUETOOTH, state)
-
-    private suspend fun run() {
+    private suspend fun run(
+        run: Run,
+        links: BleLinks,
+    ) {
         var attempts = 0
-        while (scope.isActive) {
+        while (run.isCurrent) {
             val started = clock()
             val end =
                 try {
-                    session()
+                    connect(run, links)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: SecurityException) {
@@ -117,50 +162,77 @@ internal class BleSource(
                 } catch (e: Exception) {
                     SessionEnd.Failed(e.message ?: "Bluetooth error")
                 }
+            // Replaced while the attempt ran: its outcome is of no interest to anyone.
+            if (!run.isCurrent) return
             if (clock() - started > 10_000_000_000L) attempts = 0
             when (end) {
                 is SessionEnd.Dropped ->
                     if (attempts < MAX_RECONNECTS) {
                         attempts++
-                        set(LinkState.Reconnecting("${end.reason} - retry $attempts/$MAX_RECONNECTS"))
-                        releaseManager()
+                        run.publish(LinkState.Reconnecting("${end.reason} - retry $attempts/$MAX_RECONNECTS"))
+                        run.release(disconnect = false)
                         delay(1500)
                     } else {
-                        set(LinkState.Error(end.reason))
-                        releaseManager()
+                        run.publish(LinkState.Error(end.reason))
+                        run.release(disconnect = false)
                         return
                     }
                 is SessionEnd.Failed -> {
-                    set(LinkState.Error(end.message))
-                    releaseManager()
+                    run.publish(LinkState.Error(end.message))
+                    run.release(disconnect = false)
                     return
                 }
             }
         }
     }
 
-    private fun releaseManager() {
-        manager?.let { quietly { it.close() } }
-        manager = null
-    }
-
     @SuppressLint("MissingPermission")
-    private suspend fun session(): SessionEnd {
+    private suspend fun session(
+        run: Run,
+        links: BleLinks,
+    ): SessionEnd {
         if (!SensorPermissions.hasBluetooth(context)) return SessionEnd.Failed("Allow Kinetism to find nearby devices, then connect again.")
         val bluetooth = context.getSystemService(BluetoothManager::class.java) ?: return SessionEnd.Failed("This phone has no Bluetooth.")
         val adapter = bluetooth.adapter ?: return SessionEnd.Failed("This phone has no Bluetooth.")
         if (!adapter.isEnabled) return SessionEnd.Failed("Bluetooth is off. Turn it on and connect again.")
-        set(LinkState.Scanning)
+        run.publish(LinkState.Scanning)
         val device =
             alreadyConnected(bluetooth)
                 ?: scan(adapter)
                 ?: return SessionEnd.Failed("$DEVICE_NAME not found. Switch the sensor on and close any other app connected to it (a connected sensor stops advertising).")
         val name = device.name?.takeIf { it.isNotBlank() } ?: DEVICE_NAME
-        set(LinkState.Connecting(name))
+        run.publish(LinkState.Connecting(name))
         val m = PhysioBleManager(context)
-        manager = m
+        val release = { disconnect: Boolean ->
+            // A late callback of a released link must not reach the next one's state.
+            m.onData = null
+            m.onLost = null
+            if (disconnect) quietly { m.disconnect().enqueue() }
+            quietly { m.close() }
+        }
+        if (!run.own(release)) return SessionEnd.Dropped("Stopped")
         lastDataNanos = clock()
-        m.onData = { bytes -> onNotification(bytes, name) }
+        // Each registration keeps its own link's id; 0 until that link is up.
+        val linkId = AtomicLong()
+        m.onData = { bytes -> run.deliver(bytes, name, links, linkId.get()) }
+        m.onLost = { links.lost(linkId.get()) }
+        try {
+            return stream(run, m, device, name, links, linkId)
+        } finally {
+            links.lost(linkId.get())
+            // Stopped between taking the client and connecting it: stop() may have run too early to disconnect.
+            if (!run.isCurrent) release(true)
+        }
+    }
+
+    private suspend fun stream(
+        run: Run,
+        m: PhysioBleManager,
+        device: BluetoothDevice,
+        name: String,
+        links: BleLinks,
+        linkId: AtomicLong,
+    ): SessionEnd {
         try {
             m
                 .connect(device)
@@ -173,15 +245,24 @@ internal class BleSource(
         } catch (e: Exception) {
             return SessionEnd.Dropped("Could not connect to $name")
         }
-        set(LinkState.Streaming(name))
+        linkId.set(links.connected())
+        run.publish(LinkState.Streaming(name))
+        return watch(run, m, name)
+    }
+
+    private suspend fun watch(
+        run: Run,
+        m: PhysioBleManager,
+        name: String,
+    ): SessionEnd {
         var silent = false
-        while (scope.isActive) {
+        while (run.isCurrent) {
             delay(500)
             if (!m.isConnected) return SessionEnd.Dropped("Sensor disconnected")
             val quiet = clock() - lastDataNanos > SILENCE_NANOS
             if (quiet && !silent) {
                 silent = true
-                set(LinkState.NoData(name))
+                run.publish(LinkState.NoData(name))
             } else if (!quiet && silent) {
                 silent = false
             }
@@ -189,14 +270,31 @@ internal class BleSource(
         return SessionEnd.Dropped("Stopped")
     }
 
+    /** One notification of the link [linkId]: the recording tap first, with the bytes untouched, then the tracker. */
+    internal fun receive(
+        bytes: ByteArray,
+        name: String,
+        links: BleLinks,
+        linkId: Long,
+        stillCurrent: () -> Boolean = { true },
+    ) {
+        val live = links.notification(linkId, bytes)
+        onNotification(bytes, name, live, stillCurrent)
+    }
+
     private fun onNotification(
         bytes: ByteArray,
         name: String,
+        live: Boolean,
+        stillCurrent: () -> Boolean,
     ) {
         val resumed = clock() - lastDataNanos > SILENCE_NANOS
         lastDataNanos = clock()
         link.atomically {
-            when (val result = FrameParser.parse(bytes)) {
+            val result = FrameParser.parse(bytes)
+            // Under the link's lock, after which a replaced run can no longer refresh the ages.
+            if (live && stillCurrent()) noteNotification(Source.BLUETOOTH, paired = result is FrameResult.Ok && result.frame.isPaired)
+            when (result) {
                 is FrameResult.Ok -> push(Source.BLUETOOTH, result.frame)
                 is FrameResult.Err -> invalid(Source.BLUETOOTH, result.error.message)
             }

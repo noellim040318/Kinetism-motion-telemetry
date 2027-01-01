@@ -226,4 +226,24 @@ class SensorLinkTest {
         assertEquals(1L to "expected 8 values, got 3", s.stats().invalidPackets to s.stats().lastInvalid)
         assertTrue(s.drain().isEmpty(), "drained frames are not returned twice")
     }
+
+    @Test
+    fun arrivalAgesFollowTheClockAndRestartWithTheSource() {
+        var now = 0L
+        val link = SensorLink { now }
+        link.reset(Source.SIMULATOR, LinkState.Simulated)
+        link.pushSimulated("0,0,0,1,0,0,0,1")
+        now = 5_000_000_000L
+        assertEquals(5_000_000_000L, link.lastNotificationAgeNanos())
+        link.pushSimulated("garbage")
+        assertEquals(0L, link.lastNotificationAgeNanos())
+        assertEquals(5_000_000_000L, link.lastPairedAgeNanos())
+        link.pushSimulated("0,0,0,1,0,0,0,0")
+        assertEquals(5_000_000_000L, link.lastPairedAgeNanos())
+        link.noteNotification(Source.BLUETOOTH, paired = true)
+        assertEquals(5_000_000_000L, link.lastPairedAgeNanos(), "another source changes nothing")
+        link.reset(Source.SIMULATOR, LinkState.Simulated)
+        assertEquals(null, link.lastNotificationAgeNanos())
+        assertEquals(null, link.lastPairedAgeNanos())
+    }
 }

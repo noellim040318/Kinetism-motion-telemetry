@@ -144,8 +144,13 @@ open class DemoWalkthroughTest {
         shot("04-patient-progress")
 
         tab("Me")
-        waitForText("Sync now")
+        waitForText("Demo mode:", substring = true)
+        // The demo sends nothing, so it offers no sync and claims no upload.
+        assertTrue(compose.onAllNodesWithText("Sync now").fetchSemanticsNodes().isEmpty())
+        assertTrue(compose.onAllNodesWithText("uploaded", substring = true).fetchSemanticsNodes().isEmpty())
         shot("05-patient-settings")
+        compose.onAllNodesWithText("Demo mode:", substring = true).onFirst().performScrollTo()
+        shot("05b-patient-sync")
 
         // The arm checks are small tiles on the Exercises tab. Measurement screens run a per-frame loop: drive the clock by hand.
         tab("Exercises")
@@ -192,7 +197,8 @@ open class DemoWalkthroughTest {
             .onFirst()
             .performScrollTo()
             .performClick()
-        waitForText("Request changes")
+        // One approval workflow: a plan to review opens in the patient's programme.
+        waitForText("Requested by the patient, not approved")
         shot("13-physio-plan-review")
         back()
         back()

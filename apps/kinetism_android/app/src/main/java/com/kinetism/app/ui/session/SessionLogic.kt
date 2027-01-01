@@ -419,6 +419,8 @@ data class SessionAttempt(
     /** Written to this phone (and queued for upload). */
     val saved: Boolean = false,
     val saveError: String? = null,
+    /** Saved into the demo, which uploads nothing. */
+    val demo: Boolean = false,
 )
 
 /** Where a recorded attempt is, in plain words, and whether that is the good state. */
@@ -430,6 +432,7 @@ fun attemptSaveText(
     attempt.practice -> "Simulator: practice only, not saved" to false
     attempt.saveError != null -> "Not saved: ${attempt.saveError}" to false
     !attempt.saved -> "Saving…" to false
+    attempt.demo -> "Saved in this demo only, not sent" to true
     refusedBecause != null -> "Saved on this phone only: the server refused it ($refusedBecause)" to false
     queued -> "Saved on this phone, waiting to upload" to false
     else -> "Uploaded for your physiotherapist" to true

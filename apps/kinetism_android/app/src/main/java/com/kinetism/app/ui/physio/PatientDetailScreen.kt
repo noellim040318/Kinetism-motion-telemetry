@@ -31,6 +31,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -51,6 +52,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.kinetism.app.demo.AssessedMovement
+import com.kinetism.app.demo.TherapistAssessment
 import com.kinetism.app.ui.PhysioDeps
 import com.kinetism.app.ui.PhysioNav
 import com.kinetism.app.ui.common.KScaffold
@@ -58,6 +61,7 @@ import com.kinetism.data.backend.InviteCodes
 import com.kinetism.data.backend.InviteStatus
 import com.kinetism.data.backend.NewInvite
 import com.kinetism.data.backend.Timestamps
+import com.kinetism.data.demo.DemoRole
 import com.kinetism.data.model.InviteRow
 import com.kinetism.data.model.PatientRow
 import com.kinetism.data.model.PlanRow
@@ -153,10 +157,22 @@ private fun PatientDetail(
     ) {
         notice?.let { Banner(it, tone = Tone.GOOD, actionLabel = "OK", onAction = { notice = null }) }
         HeaderCard(overview, now, zone)
+        if (deps.container.demoViewer()?.isLinkedPhysio(patient.id) == true) {
+            PrimaryButton("Assessment and programme", { nav.toProgramme(patient.id) })
+            SecondaryButton("Exercise history and replay", { nav.toHistory(patient.id) }, Modifier.fillMaxWidth())
+            SecondaryButton("Exercise progress", { nav.toOutcomes(patient.id) }, Modifier.fillMaxWidth())
+            SecondaryButton("Open as this patient (demo)", {
+                deps.container.demoPatientId = patient.id
+                deps.container.startDemo(DemoRole.PATIENT)
+            }, Modifier.fillMaxWidth())
+            LaunchedEffect(patient.id) { deps.container.demoPatientId = patient.id }
+        }
         if (!patient.linked) InviteCard(deps, patient, invites, now, zone)
         AttentionCard(overview, zone, nav, onReminder = if (patient.linked) ({ dialog = DetailDialog.REMINDER }) else null)
+        val entered = deps.container.demoViewer()?.let { deps.container.demoRecords.assessments(it, patient.id).lastOrNull() }
+        entered?.let { EnteredGradesCard(it, zone) }
         GradesCard(overview, zone, nav)
-        PlanCard(plans, now, zone, patient, nav)
+        PlanCard(plans, now, zone, patient, nav, demo = deps.isDemo)
         ActivityCard(activity, now, zone)
         ActionsCard(patient, nav, onReminder = { dialog = DetailDialog.REMINDER }, onClinicGrade = { dialog = DetailDialog.CLINIC_GRADE })
         ProfileCard(deps, patient, onSaved = { notice = "Profile saved." })
@@ -283,6 +299,26 @@ private fun InfoLine(
 }
 
 // --------------------------------------------------------------------------- grades
+
+/** What the physiotherapist last entered in the demonstration, with its date. Never an estimate. */
+@Composable
+private fun EnteredGradesCard(
+    assessment: TherapistAssessment,
+    zone: ZoneId,
+) {
+    KCard(Modifier.fillMaxWidth()) {
+        SectionHeader("Your latest grades")
+        val date = Timestamps.parse(assessment.at)?.let { formatDate(it, zone) }.orEmpty()
+        Text(
+            "Entered by the physiotherapist · $date · ${assessment.affectedSide} side",
+            style = MaterialTheme.typography.bodySmall,
+            color = Kin.Muted,
+        )
+        for (movement in AssessedMovement.entries) {
+            KeyValue(movement.label, assessment.grades[movement.key]?.let { "Grade $it" } ?: "Not assessed")
+        }
+    }
+}
 
 @Composable
 private fun GradesCard(
@@ -413,12 +449,13 @@ private fun PlanCard(
     zone: ZoneId,
     patient: PatientRow,
     nav: PhysioNav,
+    demo: Boolean,
 ) {
     val current = currentPlan(plans, now)
     val expired = if (current == null) lastExpiredPlan(plans, now) else null
     val others = plans.filter { it.id != current?.id }.sortedByDescending { it.version }
     KCard(Modifier.fillMaxWidth()) {
-        SectionHeader("Exercise plan", action = { SecondaryButton("New plan", { nav.toNewPlan(patient.id) }) })
+        SectionHeader("Exercise plan", action = { SecondaryButton(if (demo) "Edit programme" else "New plan", { nav.toNewPlan(patient.id) }) })
         Spacer(Modifier.height(8.dp))
         when {
             current != null -> {
@@ -487,7 +524,7 @@ private fun CurrentPlan(
     for (item in plan.items) {
         val details =
             listOfNotNull(
-                "level ${item.exerciseLevel}",
+                "level ${item.exerciseLevel}".takeIf { item.exerciseLevel > 0 },
                 assistanceLabel(item.assistanceMode).lowercase(),
                 item.prescribedReps?.let { "$it reps" },
                 "caregiver".takeIf { item.caregiverRequired },

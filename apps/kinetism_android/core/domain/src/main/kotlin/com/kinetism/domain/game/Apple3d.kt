@@ -76,6 +76,17 @@ class Apple3dTracer(
     private var tracedTime = 0.0
     private var milestone = 0
 
+    /** Set by [interrupt] until the hand is back at the next checkpoint. */
+    private var rejoining = false
+
+    /**
+     * Tracking was lost: the checkpoints the hand may have passed unseen are not credited, so
+     * progress goes on only from the next one.
+     */
+    fun interrupt() {
+        rejoining = started
+    }
+
     fun startPoint(): Vec3 = path.points[0]
 
     /** Where the hand should be now: the start circle, then the next checkpoint. */
@@ -124,10 +135,11 @@ class Apple3dTracer(
         if (nearest <= tolerance) {
             onPath += dt
         }
-        val last = minOf(next + LOOKAHEAD, n - 1)
+        val last = if (rejoining) next else minOf(next + LOOKAHEAD, n - 1)
         val reached = (next..last).reversed().firstOrNull { dist3(hand, path.points[it]) <= tolerance }
         if (reached != null) {
             next = reached + 1
+            rejoining = false
         }
         val percent = (coverage() * 100.0).asU8()
         for (m in intArrayOf(25, 50, 75)) {
@@ -153,6 +165,7 @@ class Apple3dTracer(
         c.onPath = onPath
         c.tracedTime = tracedTime
         c.milestone = milestone
+        c.rejoining = rejoining
         return c
     }
 }

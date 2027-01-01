@@ -9,6 +9,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -28,20 +29,30 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import com.kinetism.app.AppContainer
 import com.kinetism.app.AppSession
+import com.kinetism.app.demo.FunctionalTasks
 import com.kinetism.app.reports.ReportScreen
 import com.kinetism.app.ui.auth.AuthFlow
 import com.kinetism.app.ui.auth.ClaimInviteScreen
 import com.kinetism.app.ui.common.KScaffold
 import com.kinetism.app.ui.common.LocalDemo
 import com.kinetism.app.ui.common.LocalEdgeLine
+import com.kinetism.app.ui.demo.ExerciseHistoryScreen
+import com.kinetism.app.ui.demo.OutcomeSessionScreen
+import com.kinetism.app.ui.demo.OutcomesScreen
+import com.kinetism.app.ui.demo.ProgrammeScreen
+import com.kinetism.app.ui.demo.ReplayScreen
+import com.kinetism.app.ui.demo.TaskScreen
 import com.kinetism.app.ui.games.PlayScreen
 import com.kinetism.app.ui.nav.AssessRoute
 import com.kinetism.app.ui.nav.ConfirmGradeRoute
 import com.kinetism.app.ui.nav.ConnectSensorRoute
+import com.kinetism.app.ui.nav.HistoryRoute
 import com.kinetism.app.ui.nav.MassageRoute
 import com.kinetism.app.ui.nav.NewPatientRoute
 import com.kinetism.app.ui.nav.NewPlanRoute
 import com.kinetism.app.ui.nav.NotificationsRoute
+import com.kinetism.app.ui.nav.OutcomeSessionRoute
+import com.kinetism.app.ui.nav.OutcomesRoute
 import com.kinetism.app.ui.nav.PatientDetailRoute
 import com.kinetism.app.ui.nav.PatientHomeRoute
 import com.kinetism.app.ui.nav.PatientProgressRoute
@@ -49,13 +60,17 @@ import com.kinetism.app.ui.nav.PhysioHomeRoute
 import com.kinetism.app.ui.nav.PlanReviewRoute
 import com.kinetism.app.ui.nav.PlansRoute
 import com.kinetism.app.ui.nav.PlayRoute
+import com.kinetism.app.ui.nav.ProgrammeRoute
 import com.kinetism.app.ui.nav.ProgressRoute
+import com.kinetism.app.ui.nav.ReplayAtRoute
+import com.kinetism.app.ui.nav.ReplayRoute
 import com.kinetism.app.ui.nav.ReportRoute
 import com.kinetism.app.ui.nav.SettingsRoute
 import com.kinetism.app.ui.notifications.NotificationsScreen
 import com.kinetism.app.ui.patient.MassageScreen
 import com.kinetism.app.ui.patient.PatientHomeScreen
 import com.kinetism.app.ui.patient.PlansScreen
+import com.kinetism.app.ui.patient.visiblePlans
 import com.kinetism.app.ui.physio.ConfirmGradeScreen
 import com.kinetism.app.ui.physio.NewPatientScreen
 import com.kinetism.app.ui.physio.NewPlanScreen
@@ -68,6 +83,7 @@ import com.kinetism.app.ui.session.ConnectSensorScreen
 import com.kinetism.app.ui.settings.SettingsScreen
 import com.kinetism.data.backend.AuthState
 import com.kinetism.data.model.PatientRow
+import com.kinetism.data.model.PlanRow
 import com.kinetism.data.repo.KinetismRepository
 import com.kinetism.ui.components.Banner
 import com.kinetism.ui.components.KinTabBar
@@ -79,6 +95,7 @@ import com.kinetism.ui.components.Tone
 import com.kinetism.ui.icons.KinIcons
 import com.kinetism.ui.theme.Kin
 import kotlinx.coroutines.launch
+import java.time.Instant
 
 /** Root: authentication, then the patient or physiotherapist app by role. */
 @Composable
@@ -102,7 +119,8 @@ fun KinetismRoot(
                 if (s == null || repo == null) {
                     LoadingBox()
                 } else {
-                    SignedIn(container, s, repo, a, DeepLink(deepLink, onDeepLinkHandled))
+                    // A new demo account starts its screens afresh.
+                    key(a.userId) { SignedIn(container, s, repo, a, DeepLink(deepLink, onDeepLinkHandled)) }
                 }
             }
         }
@@ -177,6 +195,7 @@ private fun PatientApp(
                 toNotifications = { nav.navigate(NotificationsRoute) { launchSingleTop = true } },
                 toSettings = { nav.switchTab(SettingsRoute, ::patientTab) },
                 toReport = { nav.navigate(ReportRoute(deps.patient.id)) },
+                toOutcomes = { nav.navigate(OutcomesRoute(deps.patient.id)) },
                 back = { nav.popBackStack() },
             )
         }
@@ -219,15 +238,56 @@ private fun PatientNavHost(
         composable<AssessRoute> { entry ->
             AssessScreen(deps, entry.toRoute<AssessRoute>().movement, onBack = actions.back, onConnectSensor = actions.toConnectSensor, onDone = actions.back)
         }
-        composable<PlayRoute> { entry -> PlayScreen(deps, entry.toRoute<PlayRoute>().planItemId, onBack = actions.back, onConnectSensor = actions.toConnectSensor) }
+        composable<PlayRoute> { entry -> ExerciseRouter(deps, entry.toRoute<PlayRoute>().planItemId, onBack = actions.back, onConnectSensor = actions.toConnectSensor) }
         composable<MassageRoute> { entry -> MassageScreen(deps, entry.toRoute<MassageRoute>().massage, onBack = actions.back) }
         composable<PlansRoute> { PlansScreen(deps, onBack = null, onPlay = actions.toPlay, onAssess = actions.toAssess) }
-        composable<ProgressRoute> { ProgressScreen(deps.repository, deps.patient, physioView = false, onBack = null, onReport = actions.toReport) }
+        composable<ProgressRoute> {
+            ProgressScreen(
+                deps.repository,
+                deps.patient,
+                physioView = false,
+                onBack = null,
+                onReport = actions.toReport,
+                onOutcomes = actions.toOutcomes.takeIf { deps.isDemo },
+            )
+        }
+        composable<OutcomesRoute> {
+            OutcomesScreen(deps.container, deps.patient.id, onSession = { nav.navigate(OutcomeSessionRoute(deps.patient.id, it)) }, onBack = actions.back)
+        }
+        composable<OutcomeSessionRoute> { entry ->
+            val route = entry.toRoute<OutcomeSessionRoute>()
+            OutcomeSessionScreen(deps.container, deps.patient.id, route.sessionId, onReplay = null, onBack = actions.back)
+        }
         composable<NotificationsRoute> { NotificationsScreen(deps.repository, onBack = actions.back, onOpenPlan = { actions.toPlans() }) }
         composable<SettingsRoute> {
             SettingsScreen(deps.container, deps.session, deps.repository, deps.patient, onBack = null, onSignOut = signOut, onConnectSensor = actions.toConnectSensor)
         }
         composable<ReportRoute> { entry -> ReportScreen(deps.repository, entry.toRoute<ReportRoute>().patientId, onBack = actions.back) }
+    }
+}
+
+/** A plan item opens its everyday task (approved, current plans only) or its game. */
+@Composable
+private fun ExerciseRouter(
+    deps: PatientDeps,
+    planItemId: String,
+    onBack: () -> Unit,
+    onConnectSensor: () -> Unit,
+) {
+    val plans by remember(deps.repository) { deps.repository.plans(deps.patient.id) }.collectAsStateWithLifecycle<List<PlanRow>?>(initialValue = null)
+    val rows = plans
+    if (rows == null) {
+        LoadingBox()
+        return
+    }
+    val now = Instant.now()
+    val playable = visiblePlans(rows).filter { it.isPlayable(now) }.flatMap { p -> p.items.map { p.id to it.id } }
+    val found = rows.firstNotNullOfOrNull { plan -> plan.items.firstOrNull { it.id == planItemId }?.let { plan to it } }
+    val task = found?.let { FunctionalTasks.byKey(it.second.exerciseKey) }
+    if (found != null && task != null && playable.any { it.second == planItemId }) {
+        TaskScreen(deps, found.first, found.second, task, onBack, onConnectSensor)
+    } else {
+        PlayScreen(deps, planItemId, onBack = onBack, onConnectSensor = onConnectSensor)
     }
 }
 
@@ -246,6 +306,9 @@ private fun PhysioApp(
                 toConfirmGrade = { nav.navigate(ConfirmGradeRoute(it)) },
                 toPlanReview = { nav.navigate(PlanReviewRoute(it)) },
                 toNewPlan = { nav.navigate(NewPlanRoute(it)) },
+                toProgramme = { nav.navigate(ProgrammeRoute(it)) },
+                toHistory = { nav.navigate(HistoryRoute(it)) },
+                toOutcomes = { nav.navigate(OutcomesRoute(it)) },
                 toProgress = { nav.navigate(PatientProgressRoute(it)) },
                 toReport = { nav.navigate(ReportRoute(it)) },
                 toNotifications = { nav.switchTab(NotificationsRoute, ::physioTab) },
@@ -275,8 +338,47 @@ private fun PhysioApp(
             composable<PhysioHomeRoute> { PhysioHomeScreen(deps, actions) }
             composable<PatientDetailRoute> { entry -> PatientDetailScreen(deps, entry.toRoute<PatientDetailRoute>().patientId, actions) }
             composable<ConfirmGradeRoute> { entry -> ConfirmGradeScreen(deps, entry.toRoute<ConfirmGradeRoute>().clientId, onBack = actions.back) }
-            composable<PlanReviewRoute> { entry -> PlanReviewScreen(deps, entry.toRoute<PlanReviewRoute>().planId, onBack = actions.back) }
-            composable<NewPlanRoute> { entry -> NewPlanScreen(deps, entry.toRoute<NewPlanRoute>().patientId, onBack = actions.back) }
+            composable<PlanReviewRoute> { entry ->
+                val planId = entry.toRoute<PlanReviewRoute>().planId
+                if (deps.isDemo) {
+                    // One approval workflow: a plan opens in its patient's programme.
+                    val plans by remember { deps.repository.allPlans() }.collectAsStateWithLifecycle(initialValue = emptyList())
+                    plans.firstOrNull { it.id == planId }?.let { ProgrammeScreen(deps, it.patientId, onBack = actions.back) }
+                } else {
+                    PlanReviewScreen(deps, planId, onBack = actions.back)
+                }
+            }
+            composable<NewPlanRoute> { entry ->
+                val patientId = entry.toRoute<NewPlanRoute>().patientId
+                if (deps.isDemo) ProgrammeScreen(deps, patientId, onBack = actions.back) else NewPlanScreen(deps, patientId, onBack = actions.back)
+            }
+            composable<ProgrammeRoute> { entry -> ProgrammeScreen(deps, entry.toRoute<ProgrammeRoute>().patientId, onBack = actions.back) }
+            composable<HistoryRoute> { entry ->
+                val id = entry.toRoute<HistoryRoute>().patientId
+                ExerciseHistoryScreen(deps, id, onReplay = { nav.navigate(ReplayRoute(id, it)) }, onBack = actions.back)
+            }
+            composable<ReplayRoute> { entry ->
+                val route = entry.toRoute<ReplayRoute>()
+                ReplayScreen(deps, route.patientId, route.sessionId, onBack = actions.back)
+            }
+            composable<OutcomesRoute> { entry ->
+                val id = entry.toRoute<OutcomesRoute>().patientId
+                OutcomesScreen(deps.container, id, onSession = { nav.navigate(OutcomeSessionRoute(id, it)) }, onBack = actions.back)
+            }
+            composable<OutcomeSessionRoute> { entry ->
+                val route = entry.toRoute<OutcomeSessionRoute>()
+                OutcomeSessionScreen(
+                    deps.container,
+                    route.patientId,
+                    route.sessionId,
+                    onReplay = { nav.navigate(ReplayAtRoute(route.patientId, route.sessionId, it)) },
+                    onBack = actions.back,
+                )
+            }
+            composable<ReplayAtRoute> { entry ->
+                val route = entry.toRoute<ReplayAtRoute>()
+                ReplayScreen(deps, route.patientId, route.sessionId, onBack = actions.back, atMs = route.atMs)
+            }
             composable<NewPatientRoute> {
                 NewPatientScreen(deps, onBack = actions.back, onCreated = { id ->
                     nav.popBackStack()

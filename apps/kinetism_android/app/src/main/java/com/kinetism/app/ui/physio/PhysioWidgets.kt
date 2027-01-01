@@ -432,7 +432,7 @@ internal fun PlanItemCard(item: PlanItemRow) {
         Text(exerciseTitle(item.exerciseKey), style = MaterialTheme.typography.titleMedium)
         Spacer(Modifier.size(6.dp))
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Pill("Level ${item.exerciseLevel}", tone = Tone.INFO)
+            if (item.exerciseLevel > 0) Pill("Level ${item.exerciseLevel}", tone = Tone.INFO)
             Pill(assistanceLabel(item.assistanceMode), tone = Tone.NEUTRAL)
             if (item.caregiverRequired) Pill("Caregiver required", tone = Tone.WARN)
         }

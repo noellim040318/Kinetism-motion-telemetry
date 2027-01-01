@@ -374,6 +374,17 @@ class ArmTrackerTest {
     }
 
     @Test
+    fun freshnessEndsBetween249And250Milliseconds() {
+        val sim = SimArm(Side.RIGHT)
+        val tracker = newTracker(Side.RIGHT)
+        calibrate(tracker, sim, false)
+        for ((ms, fresh) in listOf(249L to true, 250L to false, 251L to false)) {
+            tracker.feed(listOf(TimedFrame(frame(sim, false), nowNanos - ms * 1_000_000L)))
+            assertEquals(fresh, tracker.hasFreshData(), "newest upper-arm frame $ms ms old")
+        }
+    }
+
+    @Test
     fun afterAGapTheHandJumpsToTheArmInsteadOfGlidingAcross() {
         val sim = SimArm(Side.RIGHT)
         val tracker = newTracker(Side.RIGHT)

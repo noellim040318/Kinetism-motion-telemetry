@@ -149,7 +149,7 @@ internal fun GameStage(
             Hud(session, hud, spec)
             when {
                 result != null -> {
-                    ResultOverlay(result, planToday, onPlayAgain = session::playAgain, onDone = onDone)
+                    ResultOverlay(result, isDemo, planToday, onPlayAgain = session::playAgain, onDone = onDone)
                 }
 
                 hud.countdown != null && !session.paused -> {
@@ -621,6 +621,9 @@ private fun PauseSheet(
     }
 }
 
+/** A saved round is on the phone. The card cannot know that a server has it. */
+internal fun savedRoundText(isDemo: Boolean): String = if (isDemo) "Saved in this demo only, not sent" else "Saved on this phone for your physio"
+
 private val resultScore = TextStyle(fontFamily = BarlowSemiCondensed, fontWeight = FontWeight.Bold, fontSize = 84.sp, lineHeight = 80.sp, fontFeatureSettings = "tnum")
 private val resultScoreUnit = TextStyle(fontFamily = BarlowSemiCondensed, fontWeight = FontWeight.SemiBold, fontSize = 42.sp, lineHeight = 44.sp)
 private val resultFacts = TextStyle(fontFamily = BarlowSemiCondensed, fontWeight = FontWeight.SemiBold, fontSize = 18.sp, lineHeight = 22.sp)
@@ -635,6 +638,7 @@ private val arcCountUnit = TextStyle(fontFamily = BarlowSemiCondensed, fontWeigh
 @Composable
 private fun ResultOverlay(
     result: RoundResult,
+    isDemo: Boolean,
     planToday: PlanToday?,
     onPlayAgain: () -> Unit,
     onDone: () -> Unit,
@@ -659,7 +663,7 @@ private fun ResultOverlay(
                     when (val save = result.save) {
                         is SaveState.NotSaved -> save.reason to Tone.PENCIL
                         SaveState.Saving -> "Saving…" to Tone.NEUTRAL
-                        SaveState.Saved -> "Saved for your physio" to Tone.GOOD
+                        SaveState.Saved -> savedRoundText(isDemo) to Tone.GOOD
                         is SaveState.Failed -> "Not saved: ${save.message}" to Tone.ERROR
                     }
                 Pill(saveText, tone = saveTone)

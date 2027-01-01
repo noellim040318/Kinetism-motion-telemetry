@@ -1,5 +1,6 @@
 package com.kinetism.app.ui.progress
 
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -11,6 +12,7 @@ import com.kinetism.app.ui.common.KScaffold
 import com.kinetism.data.model.PatientRow
 import com.kinetism.data.repo.KinetismRepository
 import com.kinetism.ui.components.LoadingBox
+import com.kinetism.ui.components.SecondaryButton
 import java.time.Instant
 import java.time.ZoneId
 
@@ -26,6 +28,8 @@ fun ProgressScreen(
     physioView: Boolean,
     onBack: (() -> Unit)?,
     onReport: () -> Unit,
+    /** Demo only: the exercise outcome counts. */
+    onOutcomes: (() -> Unit)? = null,
 ) {
     val assessments by remember(repository, patient.id) { repository.assessments(patient.id) }.collectAsStateWithLifecycle(initialValue = null)
     val measurements by remember(repository, patient.id) { repository.measurements(patient.id) }.collectAsStateWithLifecycle(initialValue = null)
@@ -44,6 +48,7 @@ fun ProgressScreen(
         onBack = onBack,
         largeTitle = onBack == null,
     ) {
+        onOutcomes?.let { SecondaryButton("Exercise outcomes", it, Modifier.fillMaxWidth()) }
         when {
             model == null -> LoadingBox(Modifier.height(240.dp), text = "Loading progress…")
             physioView -> PhysioProgress(model, onReport)

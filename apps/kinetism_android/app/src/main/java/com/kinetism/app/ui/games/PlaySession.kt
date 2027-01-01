@@ -7,6 +7,9 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
+import com.kinetism.app.demo.DemoRecording
+import com.kinetism.app.demo.GameEvaluation
+import com.kinetism.app.demo.SessionEnd
 import com.kinetism.app.ui.session.LiveArm
 import com.kinetism.app.ui.session.LiveArmState
 import com.kinetism.data.model.GameSessionRow
@@ -101,7 +104,10 @@ class PlayEnv(
     val history: List<GameSessionRow>,
     /** Stores a finished round (the repository's `saveGameSession`). */
     val save: suspend (GameSessionRow) -> Unit,
-)
+) {
+    /** Demo only: a new movement recording for the round that starts, or null for none. */
+    var record: (RoundSpec, LiveArmState) -> DemoRecording? = { _, _ -> null }
+}
 
 sealed interface SaveState {
     data class NotSaved(
@@ -216,6 +222,17 @@ class PlaySession(
 
     var env: PlayEnv? = null
 
+    /** Demo, real sensor: the patient chose to keep this movement for replay. */
+    var keepMovement by mutableStateOf(false)
+
+    /** The round stopped for pain had a recording, which is kept. */
+    var keptOnPain by mutableStateOf(false)
+        private set
+    private var recording: DemoRecording? = null
+    private var evaluation: GameEvaluation? = null
+    private var recordedPause = false
+    private var recordedReps = 0
+
     /** The activity's orientation before the game locked it upright (restored on leaving). */
     var originalOrientation: Int? = null
 
@@ -223,7 +240,7 @@ class PlaySession(
     val projector = Projector()
     val effects = Effects3d()
     val trail = Trail3d()
-    val mesh = ArmMesh()
+    val mesh = ArmMesh(FIGURE_CAPACITY)
 
     /** The display-smoothed arm (never used for scoring). */
     var shown: ArmSkeleton? = null
@@ -239,6 +256,11 @@ class PlaySession(
 
     private var simulatorUsed = false
     private var lastResumed = 0
+    private var lastHandGaps = 0
+    private var lastMeasurement = 0
+
+    /** Time on the newest pose that no later measurement has covered yet. */
+    private var unconfirmed = 0.0
     private var feedback: List<String> = emptyList()
     private var feedbackLeft = 0.0
     private var feedbackVersion = 0
@@ -258,6 +280,8 @@ class PlaySession(
     private var hudIndex = 0
 
     override fun onCleared() {
+        // Left without ending: the recording stays marked as interrupted.
+        recording?.close()
         speaker?.shutdown()
     }
 
@@ -280,9 +304,18 @@ class PlaySession(
             return
         }
         stoppedForPain = false
+        keptOnPain = false
+        closeRecording(SessionEnd.STOPPED)
+        recording = env.record(spec, env.arm.state.value)
+        recordedPause = false
+        recordedReps = 0
         game = buildGame(spec)
+        evaluation = game?.let { GameEvaluation.of(it, spec.level.key, env.arm.state.value.headingMeasured) }
         simulatorUsed = false
         lastResumed = env.arm.state.value.resumedCount
+        lastHandGaps = env.arm.state.value.handGapCount
+        lastMeasurement = env.arm.state.value.measurementCount
+        unconfirmed = 0.0
         feedback = emptyList()
         feedbackLeft = 0.0
         feedbackVersion++
@@ -303,6 +336,7 @@ class PlaySession(
 
     /** Ends the round without saving it and goes back to the briefing. */
     fun endRound() {
+        closeRecording(SessionEnd.STOPPED)
         confirmingExit = false
         paused = false
         game = null
@@ -320,6 +354,8 @@ class PlaySession(
      */
     fun stopForPain() {
         if (game == null || result != null) return
+        keptOnPain = recording != null
+        closeRecording(SessionEnd.PAIN)
         endRound()
         stoppedForPain = true
         voice.say(PAIN_LINE, true)
@@ -424,8 +460,9 @@ class PlaySession(
         val game = game
         val spec = spec
         if (stage == PlayStage.PLAYING && game != null && env != null && spec != null) {
-            val resumed = live.resumedCount != lastResumed
+            val resumed = live.resumedCount != lastResumed || live.handGapCount != lastHandGaps
             lastResumed = live.resumedCount
+            lastHandGaps = live.handGapCount
             if (live.simulated) {
                 simulatorUsed = true
                 driveSimulator(env.arm, game, live, spec.side, dt)
@@ -436,13 +473,53 @@ class PlaySession(
                     // The hand moves unseen during a pause: the next stroke starts fresh.
                     game.interrupt()
                     trail.clear()
+                    unconfirmed = 0.0
                 } else {
                     advance(game, live, dt, resumed)
                 }
             }
+            record(game, live)
             updateHud(game, live)
         }
         frame++
+    }
+
+    private fun record(
+        game: Game,
+        live: LiveArmState,
+    ) {
+        val recording = recording ?: return
+        if (paused != recordedPause) {
+            recordedPause = paused
+            recording.mark(if (paused) "pause" else "resume")
+        }
+        if (paused) return
+        live.measured?.let(recording::pose)
+        evaluation?.tick(recording.elapsedMs(), live.measured, live.handGapCount)
+        val reps = repTally(game).first
+        if (reps > recordedReps) {
+            recordedReps = reps
+            recording.mark("rep", "Repetition $reps")
+        }
+    }
+
+    private fun closeRecording(status: String) {
+        val game = game
+        val tally = game?.let(::repTally)
+        recording?.let { keepEvaluation(it, status, tally?.second ?: 0) }
+        recording?.finish(status, tally?.first ?: 0, tally?.second ?: 0)
+        recording = null
+    }
+
+    private fun keepEvaluation(
+        recording: DemoRecording,
+        status: String,
+        reps: Int,
+    ) {
+        val evaluation = evaluation ?: return
+        evaluation.close(recording.elapsedMs(), status)
+        recording.evaluated(evaluation.attempts, status, 1, reps)
+        this.evaluation = null
     }
 
     private fun advance(
@@ -453,6 +530,9 @@ class PlaySession(
     ) {
         val following = live.hasFreshData
         val elevation = live.pose?.elevationDeg ?: 0.0
+        val measured = live.measurementCount != lastMeasurement
+        lastMeasurement = live.measurementCount
+        if (resumed) unconfirmed = 0.0
         when (val mode = game.mode) {
             is Mode.Pnf3d -> {
                 val round = mode.round
@@ -461,7 +541,7 @@ class PlaySession(
                 val frame = if (following) live.skeleton?.let { Frame.fromSkeleton(it, rotation) } else null
                 trail.push(frame?.bladeTip)
                 if (frame == null || resumed) game.interrupt()
-                val (events, raw) = game.update3d(frame, elevation, dt)
+                val (events, raw) = game.update3d(frame, elevation, credit(frame != null, measured, dt))
                 for (e in raw) onRaw(round, e)
                 for (e in events) onEvent(game, e, live)
             }
@@ -469,9 +549,9 @@ class PlaySession(
             is Mode.Reach -> {
                 val round = mode.round
                 val target = round.current()
-                val hand = if (following) live.skeleton?.let { Hand.fromWrist(it.wrist) } else null
+                val hand = if (following) measuredHand(live) else null
                 if (hand == null || resumed) game.interrupt()
-                for (e in game.updateReach(hand, elevation, dt)) {
+                for (e in game.updateReach(hand, elevation, credit(hand != null, measured, dt))) {
                     if (e == GameEvent.TargetReached && target != null) {
                         val at = target.anchor(round.reach)
                         effects.burst(at, ACCENT)
@@ -482,14 +562,39 @@ class PlaySession(
             }
 
             is Mode.Apple3d -> {
-                val hand = if (following) live.skeleton?.let { Hand.fromWrist(it.wrist) } else null
+                val hand = if (following) measuredHand(live) else null
                 if (hand == null || resumed) game.interrupt()
-                for (e in game.updateApple3d(hand, elevation, dt)) onEvent(game, e, live)
+                for (e in game.updateApple3d(hand, elevation, credit(hand != null, measured, dt))) onEvent(game, e, live)
             }
 
             is Mode.Apple, is Mode.Pnf -> {}
         }
     }
+
+    /**
+     * The time a round may count this frame. A pose stays on screen for a moment after the last
+     * measurement, and that moment alone must not complete a hold: while the hand is followed,
+     * time is counted only when a newer measurement arrives, and dropped if none does.
+     */
+    private fun credit(
+        following: Boolean,
+        measured: Boolean,
+        dt: Double,
+    ): Double {
+        if (!following) {
+            unconfirmed = 0.0
+            return dt
+        }
+        unconfirmed += dt
+        if (!measured) return 0.0
+        return unconfirmed.also { unconfirmed = 0.0 }
+    }
+
+    /**
+     * The hand, only while the forearm is measured: without it the skeleton's wrist is where a
+     * straight arm would be, which is for drawing and never for scoring (as `Frame.fromSkeleton`).
+     */
+    private fun measuredHand(live: LiveArmState): Hand? = live.skeleton?.takeIf { it.forearmMeasured }?.let { Hand.fromWrist(it.wrist) }
 
     private fun onRaw(
         round: Round3d,
@@ -572,6 +677,22 @@ class PlaySession(
         val now = Instant.now()
         val patient = env.patient
         val session = game.toSession(domainPatient(patient), now, SOURCE_ANDROID)
+        live?.measured?.let { recording?.pose(it) }
+        // The repetition that ends the round is marked here: the recording closes before the frame does.
+        val done = repTally(game).first
+        if (done > recordedReps) recording?.mark("rep", "Repetition $done")
+        recording?.let {
+            evaluation?.tick(it.elapsedMs(), live?.measured, live?.handGapCount ?: lastHandGaps)
+            keepEvaluation(it, SessionEnd.COMPLETED, repTally(game).second)
+        }
+        recording?.finish(
+            SessionEnd.COMPLETED,
+            session.reps,
+            repTally(game).second,
+            session.scorePercent,
+            "${session.cleanReps} of ${session.reps} clean",
+        )
+        recording = null
         val clientId = UUID.randomUUID().toString()
         val decision = decideSave(session, spec.item, spec.warmup, simulatorUsed, env.isDemo, clientId)
         val row = decision.row

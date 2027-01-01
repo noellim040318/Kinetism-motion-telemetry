@@ -5,6 +5,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.withFrameNanos
 import com.kinetism.app.AppContainer
+import com.kinetism.app.demo.PoseSample
 import com.kinetism.app.ui.PatientDeps
 import com.kinetism.data.model.PatientRow
 import com.kinetism.domain.clinical.Anthropometrics
@@ -20,6 +21,7 @@ import com.kinetism.domain.kinematics.SimArm
 import com.kinetism.domain.math.Pt
 import com.kinetism.domain.math.Quat
 import com.kinetism.domain.sensor.LinkStats
+import com.kinetism.domain.sensor.SensorFrame
 import com.kinetism.domain.sensor.Source
 import com.kinetism.domain.sensor.TimedFrame
 import com.kinetism.domain.sensor.Udp
@@ -141,9 +143,18 @@ data class LiveArmState(
     val historyNowSeconds: Double = 0.0,
     /** Increments every time frames resume after a gap (see [LiveArmEvent.ResumedAfterGap]). */
     val resumedCount: Int = 0,
+    /**
+     * Increments every time received frames lacked one of the two sensors, also when a later
+     * frame in the same tick had both: the hand was not measured all the way through.
+     */
+    val handGapCount: Int = 0,
+    /** Increments every time newly received frames measured the hand with both sensors. */
+    val measurementCount: Int = 0,
     /** Why the calibration was dropped, until cleared or recalibrated. */
     val notice: String? = null,
     val sim: SimSnapshot = SimSnapshot(),
+    /** The pose measured by frames received in this tick, for demo recording; null without new frames. */
+    val measured: PoseSample? = null,
     val rotationCalibrated: Boolean = false,
     val capturingNeutral: Boolean = false,
     val neutralProgress: Float = 0f,
@@ -201,6 +212,24 @@ data class LiveArmState(
     }
 }
 
+/** The pose [frame] measured, as a demonstration recording keeps it; null when it measured none. */
+internal fun measuredPose(
+    tracker: ArmTracker,
+    frame: SensorFrame?,
+): PoseSample? {
+    if (frame == null || !tracker.isCalibrated() || !tracker.hasFreshData()) return null
+    val sk = tracker.skeleton() ?: return null
+    val forearm = sk.forearmMeasured && frame.forearm != null
+    return PoseSample(
+        t = 0L,
+        upper = listOf(sk.upperDir.x, sk.upperDir.y, sk.upperDir.z),
+        forearm = if (forearm) listOf(sk.forearmDir.x, sk.forearmDir.y, sk.forearmDir.z) else null,
+        palm = if (forearm) listOf(sk.palmNormal.x, sk.palmNormal.y, sk.palmNormal.z) else null,
+        rawUpper = frame.upper?.let { listOf(it.w, it.x, it.y, it.z) },
+        rawForearm = frame.forearm?.let { listOf(it.w, it.x, it.y, it.z) },
+    )
+}
+
 /**
  * The patient's live arm, shared app-wide (one per patient, see [LiveArms]): the domain
  * [ArmTracker] fed from the sensor hub, the source-switching rules of the desktop app and the
@@ -246,6 +275,8 @@ class LiveArm(
     private var simAccumulator = 0.0
     private var wasCalibrated = false
     private var resumedCount = 0
+    private var handGapCount = 0
+    private var measurementCount = 0
     private var notice: String? = null
     private var history: List<HistorySample> = emptyList()
     private var historyNow = 0.0
@@ -291,12 +322,14 @@ class LiveArm(
         val frames = port.drain()
         // After draining, so frames from a new board are never fed to the old calibration.
         noteWifiSender(port.stats().wifiSender)
+        if (frames.any { it.frame.upper == null || it.frame.forearm == null }) handGapCount++
+        if (frames.any { it.frame.upper != null && it.frame.forearm != null }) measurementCount++
         if (tracker.feed(frames)) {
             resumedCount++
             mutableEvents.tryEmit(LiveArmEvent.ResumedAfterGap)
         }
         if (frames.isNotEmpty()) scanHistory()
-        return publish()
+        return publish(frames.lastOrNull { it.frame.upper != null }?.frame)
     }
 
     /** Ticks every display frame until cancelled. Needs a frame clock: call it from a `LaunchedEffect`. */
@@ -483,7 +516,7 @@ class LiveArm(
         historyNow = tracker.nowSeconds()
     }
 
-    private fun publish(): LiveArmState {
+    private fun publish(frame: SensorFrame? = null): LiveArmState {
         val calibrated = tracker.isCalibrated()
         if (calibrated && !wasCalibrated) {
             // A fresh calibration starts the first attempt (the tracker reset its peaks).
@@ -516,7 +549,10 @@ class LiveArm(
                 history = history,
                 historyNowSeconds = historyNow,
                 resumedCount = resumedCount,
+                handGapCount = handGapCount,
+                measurementCount = measurementCount,
                 notice = notice,
+                measured = measuredPose(tracker, frame),
                 sim = SimSnapshot(simArm.elevationDeg, simArm.planeDeg, simArm.elbowDeg),
                 rotationCalibrated = tracker.hasRotationCalibration(),
                 capturingNeutral = tracker.isCapturingNeutral(),

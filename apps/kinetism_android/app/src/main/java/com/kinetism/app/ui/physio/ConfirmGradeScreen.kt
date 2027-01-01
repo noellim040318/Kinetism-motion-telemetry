@@ -79,7 +79,10 @@ private fun ConfirmGrade(
     val explanation = remember(assessment, measurement, patient) { explainProvisional(assessment, measurement, patient) }
     val zone = remember { ZoneId.systemDefault() }
     val keys = arrayOf<Any?>(assessment.clientId, assessment.status, assessment.clinicalGrade, assessment.clinicalModifier)
-    var grade by rememberSaveable(*keys) { mutableStateOf(assessment.clinicalGrade ?: assessment.provisionalGrade) }
+    var grade by rememberSaveable(*keys) {
+        // In the demonstration the physiotherapist's grade is never filled from the automatic one.
+        mutableStateOf(assessment.clinicalGrade ?: assessment.provisionalGrade.takeUnless { deps.isDemo })
+    }
     var modifierKeyState by rememberSaveable(*keys) { mutableStateOf(assessment.clinicalModifier) }
     var notes by rememberSaveable(*keys) { mutableStateOf(assessment.clinicianNotes.orEmpty()) }
     var saved by remember { mutableStateOf<String?>(null) }

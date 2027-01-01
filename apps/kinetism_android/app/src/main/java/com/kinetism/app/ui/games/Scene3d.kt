@@ -41,7 +41,7 @@ import kotlin.math.sin
  * face buffers: only a few small objects are allocated.
  */
 
-const val FLOOR_Z: Double = -1.25
+const val FLOOR_Z: Double = -1.73
 
 /** The game is always drawn on black (DESIGN.md), whatever the app's appearance. */
 private val GAME = Palettes.Dark
@@ -49,7 +49,6 @@ private val GAME = Palettes.Dark
 /** The 3D scene's background (DESIGN.md `scene`), also behind the exercise screen's picture. */
 internal val SCENE_BACKGROUND = Color(0xFF0E181E)
 private val GRID = Color.White.copy(alpha = 22f / 255f)
-private val BODY = Color.White.copy(alpha = 46f / 255f)
 private val DROP_LINE = Color.White.copy(alpha = 28f / 255f)
 private val SHADOW = Color.Black.copy(alpha = 80f / 255f)
 private val GOLD = Color(0xFFFFD54F)
@@ -99,8 +98,6 @@ class GameRenderer(
     private val targetLabel = measurer.measure("Target", labelStyle)
     private val appleStartLabel = measurer.measure("START", labelStyle.copy(fontSize = 18.sp))
     private val calibrateNotice = measurer.measure("Calibrate the arm to see it in 3D", TextStyle(fontSize = 16.sp, color = GAME.muted))
-    private val forearmNotice =
-        measurer.measure("Forearm sensor not reporting: arm drawn straight, wrist unknown", TextStyle(fontSize = 14.sp, color = GAME.attention))
     private val numberStyle = TextStyle(fontSize = 16.sp, fontWeight = FontWeight.Bold)
     private val numberLabels = arrayOfNulls<TextLayoutResult>(8)
     private val popupStyle = TextStyle(fontSize = 20.sp, fontWeight = FontWeight.Bold)
@@ -131,7 +128,7 @@ class GameRenderer(
         val p = session.projector
         p.setup(session.camera, size.width, size.height)
         val spec = session.spec ?: return@with
-        floorAndBody(p, spec.side)
+        floor(p)
         when (val mode = session.game?.mode) {
             is Mode.Pnf3d -> drawRound(p, mode.round)
             is Mode.Reach -> drawReach(p, mode.round, session.time)
@@ -141,13 +138,16 @@ class GameRenderer(
         drawTrail(p, session.trail)
         val sk = session.shown
         if (sk != null) {
-            dropShadow(p, sk.wrist, 0.06)
-            dropShadow(p, sk.bladeTip, 0.04)
+            // An unmeasured forearm is not drawn: the HUD says why.
+            if (sk.forearmMeasured) {
+                dropShadow(p, sk.wrist, 0.06)
+                dropShadow(p, sk.bladeTip, 0.04)
+            }
             val alpha = if (session.live?.hasFreshData == true) 1f else 0.4f
-            drawArm(p, session.mesh.build(sk), alpha)
-            drawBlade(p, sk, alpha)
-            if (!sk.forearmMeasured) centered(forearmNotice, size.width / 2f, 60f * dp)
+            drawFigure(p, session.mesh, sk, spec.side, alpha)
+            if (sk.forearmMeasured) drawBlade(p, sk, alpha)
         } else {
+            drawFigure(p, session.mesh, null, spec.side, 1f)
             centered(calibrateNotice, size.width / 2f, size.height / 2f)
         }
         drawEffects(p, session.effects)
@@ -209,25 +209,36 @@ class GameRenderer(
         }
     }
 
-    private fun DrawScope.floorAndBody(
+    /** The floor, the body and, when there is a pose, the measured arm (faded while it is stale). */
+    internal fun DrawScope.figure(
         p: Projector,
+        mesh: ArmMesh,
+        sk: ArmSkeleton?,
         side: Side,
+        alpha: Float,
     ) {
+        floor(p)
+        drawFigure(p, mesh, sk, side, alpha)
+    }
+
+    private fun DrawScope.drawFigure(
+        p: Projector,
+        mesh: ArmMesh,
+        sk: ArmSkeleton?,
+        side: Side,
+        alpha: Float,
+    ) {
+        if (sk != null) mesh.build(sk) else mesh.clear()
+        val armFaces = mesh.size
+        drawArm(p, mesh.appendBody(side), alpha, armFaces)
+    }
+
+    private fun DrawScope.floor(p: Projector) {
         for (i in -4..4) {
             val v = i * 0.5
             line3(p, v, -2.0, FLOOR_Z, v, 2.0, FLOOR_Z, 2f, GRID)
             line3(p, -2.0, v, FLOOR_Z, 2.0, v, FLOOR_Z, 2f, GRID)
         }
-        // Ghost trunk (fixed: there is no trunk sensor).
-        val ox = -side.sign * 0.65
-        line3(p, 0.0, 0.0, 0.0, ox, 0.0, 0.0, 5f, BODY)
-        line3(p, ox, 0.0, 0.0, ox, 0.0, -0.95, 5f, BODY)
-        line3(p, ox, 0.0, -0.95, 0.0, 0.0, -0.95, 5f, BODY)
-        line3(p, 0.0, 0.0, -0.95, 0.0, 0.0, 0.0, 5f, BODY)
-        val nx = ox * 0.5
-        line3(p, nx, 0.0, 0.0, nx, 0.0, 0.22, 5f, BODY)
-        if (p.project(nx, 0.0, 0.40)) drawCircle(BODY, radius = 0.18f * p.scale, center = Offset(p.x, p.y), style = stroke2)
-        line3(p, nx, 0.0, 0.40, nx, 0.2, 0.40, 3f, BODY)
     }
 
     private fun ensureCapacity(n: Int) {
@@ -247,6 +258,8 @@ class GameRenderer(
         p: Projector,
         mesh: ArmMesh,
         alpha: Float,
+        /** Faces from here on are the body: it does not fade with the arm. */
+        armFaces: Int,
     ) {
         val n = mesh.size
         ensureCapacity(n)
@@ -319,7 +332,7 @@ class GameRenderer(
             val r = min(255f, ((c shr 16) and 0xFF) * lit).toInt()
             val g = min(255f, ((c shr 8) and 0xFF) * lit).toInt()
             val b = min(255f, (c and 0xFF) * lit).toInt()
-            val a = (alpha * 255f).coerceIn(0f, 255f).toInt()
+            val a = ((if (f < armFaces) alpha else 1f) * 255f).coerceIn(0f, 255f).toInt()
             faceColors[drawn] = (a shl 24) or (r shl 16) or (g shl 8) or b
             // Markings sit on the hand surface: drawn after what is under them.
             val order = (if (mesh.decals[f]) depth - 0.05 else depth).toFloat().coerceAtLeast(0f)

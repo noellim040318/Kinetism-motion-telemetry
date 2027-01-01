@@ -55,6 +55,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.kinetism.app.ui.PatientDeps
 import com.kinetism.app.ui.common.KScaffold
+import com.kinetism.app.ui.demo.FigureView
 import com.kinetism.app.ui.patient.PatientPlans
 import com.kinetism.app.ui.patient.ProposePlanCard
 import com.kinetism.app.ui.patient.canProposePlan
@@ -289,7 +290,7 @@ fun AssessScreen(
         val result = gradeAttempt(measure)
         val practice = practiceOnly(state.simulated, deps.isDemo)
         val number = session.attempts.count { it.measure.movement == move } + 1
-        val attempt = SessionAttempt(number, UUID.randomUUID().toString(), measure, result, practice)
+        val attempt = SessionAttempt(number, UUID.randomUUID().toString(), measure, result, practice, demo = deps.isDemo)
         session.attempts.add(attempt)
         session.showDetails = false
         session.showResult = true
@@ -763,6 +764,7 @@ internal fun LiveStage(
     }
 
     if (attempts.isNotEmpty()) TriesCard(attempts, outbox)
+    FigureView(live.side, { live.skeleton }, height = 300.dp)
     if (live.simulated) SimulatorControls(arm, live.sim)
     if (attempts.isNotEmpty() && !session.showResult) SecondaryButton(finishLabel, onFinish, Modifier.fillMaxWidth())
     QuietButton("Calibrate again", { arm.recalibrate() }, Modifier.fillMaxWidth())

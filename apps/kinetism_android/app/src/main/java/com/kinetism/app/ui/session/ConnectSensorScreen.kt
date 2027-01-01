@@ -85,6 +85,9 @@ fun ConnectSensorScreen(
     var denied by rememberSaveable { mutableStateOf(false) }
     var deniedForGood by rememberSaveable { mutableStateOf(false) }
     var left by remember { mutableStateOf(false) }
+    // Non-null only while a debug demo has engineering recording switched on.
+    val recorder by container.engineeringRecording.controller.collectAsStateWithLifecycle()
+    val engineering = recorder?.takeIf { deps.isDemo }
 
     // Leaves once: the automatic continue and the Done button must not both pop the screen.
     fun leave() {
@@ -133,6 +136,8 @@ fun ConnectSensorScreen(
     // Continue on its own only once the chosen sensor sends readings and nothing needs checking.
     val ready =
         requested != null &&
+            // Engineering recording works from this screen, so it stays.
+            engineering == null &&
             requested == active &&
             snapshot.stats.packets > 0 &&
             (status.level == StatusLevel.LIVE || status.level == StatusLevel.SIMULATED)
@@ -175,6 +180,11 @@ fun ConnectSensorScreen(
                 },
                 tone = Tone.WARN,
             )
+        }
+
+        if (engineering != null) {
+            RecordingPanel(container.engineeringRecording, engineering, hub)
+            if (active == Source.SIMULATOR) SimulatorControls(arm, armState.sim)
         }
 
         SectionHeader("Choose the sensor")
